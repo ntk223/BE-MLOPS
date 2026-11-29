@@ -76,7 +76,7 @@ class EvaluationEndpointTests(unittest.TestCase):
         self.root = Path(self._tmp.name) / "evaluations"
         self.root.mkdir()
         self.client = TestClient(
-            create_app(BackendSettings(evaluations_dir=str(self.root)))
+            create_app(BackendSettings(auth_required=False, evaluations_dir=str(self.root)))
         )
 
     def tearDown(self) -> None:
@@ -179,7 +179,7 @@ class EvaluationEndpointTests(unittest.TestCase):
         self.assertNotEqual(response.status_code, 200)
 
     def test_endpoints_503_when_dir_not_configured(self) -> None:
-        client = TestClient(create_app(BackendSettings()))
+        client = TestClient(create_app(BackendSettings(auth_required=False)))
         for path in ("/evaluations", "/evaluations/eval-report-20261106"):
             response = client.get(path)
             self.assertEqual(response.status_code, 503)
@@ -251,6 +251,7 @@ class EvaluationRunTriggerTests(unittest.TestCase):
         self.client = TestClient(
             create_app(
                 BackendSettings(
+                    auth_required=False,
                     evaluations_dir=str(self.root),
                     ml_repo_dir=str(self.ml_repo),
                 )
@@ -344,14 +345,14 @@ class EvaluationRunTriggerTests(unittest.TestCase):
 
     def test_run_503_when_ml_repo_dir_not_configured(self) -> None:
         client = TestClient(
-            create_app(BackendSettings(evaluations_dir=str(self.root)))
+            create_app(BackendSettings(auth_required=False, evaluations_dir=str(self.root)))
         )
         response = client.post("/evaluations/run")
         self.assertEqual(response.status_code, 503)
         self.assertIn("ml_runner_not_configured", response.json()["detail"])
 
     def test_run_503_when_evaluations_dir_not_configured(self) -> None:
-        client = TestClient(create_app(BackendSettings(ml_repo_dir="x")))
+        client = TestClient(create_app(BackendSettings(auth_required=False, ml_repo_dir="x")))
         response = client.post("/evaluations/run")
         self.assertEqual(response.status_code, 503)
         self.assertIn(

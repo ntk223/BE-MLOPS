@@ -27,7 +27,7 @@ def _database_available() -> bool:
 
 DB_AVAILABLE = _database_available()
 
-SETTINGS = BackendSettings(database_url=TEST_DATABASE_URL)
+SETTINGS = BackendSettings(auth_required=False, database_url=TEST_DATABASE_URL)
 
 
 def _count(factory, action=None, entity=None) -> int:
@@ -139,7 +139,7 @@ class AuditLogEndpointTests(unittest.TestCase):
 
 class AuditLogEndpointNoDbTests(unittest.TestCase):
     def test_503_without_database_url(self) -> None:
-        client = TestClient(create_app(BackendSettings()))
+        client = TestClient(create_app(BackendSettings(auth_required=False)))
         response = client.get("/audit-logs")
         self.assertEqual(response.status_code, 503)
         self.assertIn("database_not_configured", response.json()["detail"])

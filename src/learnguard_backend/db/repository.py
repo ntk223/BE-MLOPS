@@ -32,6 +32,7 @@ from learnguard_backend.db.models import (
     DecisionRecord,
     LLMCallRecord,
     MLPredictionRecord,
+    UserRecord,
 )
 
 
@@ -583,6 +584,29 @@ class SQLUserRepository:
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
+
+    @staticmethod
+    def _to_record(row: User) -> UserRecord:
+        return UserRecord(
+            user_id=row.user_id,
+            email=row.email,
+            full_name=row.full_name,
+            role=row.role,
+            password_hash=row.password_hash,
+            active=row.active,
+        )
+
+    def find_by_email(self, email: str) -> UserRecord | None:
+        with self._session_factory() as session:
+            rows = session.scalars(
+                select(User).where(func.lower(User.email) == email).limit(2)
+            ).all()
+            return self._to_record(rows[0]) if len(rows) == 1 else None
+
+    def get(self, user_id: int) -> UserRecord | None:
+        with self._session_factory() as session:
+            row = session.get(User, user_id)
+            return self._to_record(row) if row is not None else None
 
     def get_or_create_system_user(self) -> int:
         with self._session_factory() as session:

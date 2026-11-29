@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -22,7 +22,18 @@ from learnguard_backend import __version__
 
 logger = logging.getLogger("learnguard_backend.api")
 from learnguard_backend.api import eval_runner
-from learnguard_backend.api.schemas import DecisionRequest, StudentListFilters
+from learnguard_backend.api.auth import (
+    AuthenticationMiddleware,
+    AuthenticationService,
+    validate_auth_settings,
+)
+from learnguard_backend.api.schemas import (
+    CurrentUserResponse,
+    DecisionRequest,
+    LoginRequest,
+    StudentListFilters,
+    TokenResponse,
+)
 from learnguard_backend.db.models import (
     AuditLogEntry,
     AuditLogRecord,
@@ -508,6 +519,7 @@ def create_app(
     """
     if settings is None:
         settings = BackendSettings.from_environment()
+    validate_auth_settings(settings)
 
     logging.basicConfig(
         level=logging.INFO,
@@ -520,6 +532,13 @@ def create_app(
         version=__version__,
     )
     app.state.settings = settings
+
+    _session_factory: sessionmaker[Session] | None = None
+    if settings.database_url:
+        _session_factory = get_session_factory(settings)
+
+    auth = AuthenticationService(settings, _session_factory)
+    app.add_middleware(AuthenticationMiddleware, auth=auth)
 
     # The advisor SPA (frontend repo, default Vite origin) calls this API
     # cross-origin. Origins are configurable; "*" is deliberately not used.
@@ -536,9 +555,22 @@ def create_app(
         max_age=600,
     )
 
-    _session_factory: sessionmaker[Session] | None = None
-    if settings.database_url:
-        _session_factory = get_session_factory(settings)
+    @app.post("/auth/login", response_model=TokenResponse, tags=["auth"])
+    def login(body: LoginRequest, request: Request) -> TokenResponse:
+        return auth.login(
+            body.email, body.password.get_secret_value(),
+            request.client.host if request.client else "",
+        )
+
+    @app.get("/auth/me", response_model=CurrentUserResponse, tags=["auth"])
+    def current_user(request: Request) -> CurrentUserResponse:
+        principal = request.state.principal
+        return CurrentUserResponse(
+            user_id=principal.user_id,
+            email=principal.email,
+            role=principal.role,
+            display_name=principal.display_name,
+        )
 
     def _repositories() -> tuple[
         SQLMLPredictionRepository, SQLAuditLogRepository
@@ -1812,16 +1844,6 @@ def _validated_brief_edits(body: dict[str, Any]) -> dict[str, Any]:
             detail="invalid_edit_payload: " + "; ".join(errors),
         )
     return updates
-
-
-class AuthenticationController:
-    def login(self, email: str, password: str) -> dict[str, str]:
-        """TODO: authenticate, issue token, and audit the login attempt."""
-        raise NotImplementedError
-
-    def current_user(self, token: str) -> UserRecord:
-        """TODO: resolve the current user and enforce active-account policy."""
-        raise NotImplementedError
 
 
 class PredictionController:

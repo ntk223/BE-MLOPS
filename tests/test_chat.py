@@ -484,7 +484,7 @@ class SQLChatRepositoryTests(unittest.TestCase):
 
 class ChatAPIRouteRegistrationTests(unittest.TestCase):
     def test_chat_routes_are_registered(self):
-        app = create_app(BackendSettings())
+        app = create_app(BackendSettings(auth_required=False))
         route_paths = [r.path for r in app.routes]
         self.assertIn("/briefs/chat/quick-prompts", route_paths)
         self.assertIn("/briefs/chat/sessions", route_paths)

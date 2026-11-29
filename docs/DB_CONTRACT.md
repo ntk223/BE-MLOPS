@@ -90,7 +90,7 @@ Mục mapping import 14 cột parquet không còn — backend không import. Cô
 | `email` | VARCHAR(255) | NOT NULL, UNIQUE |
 | `full_name` | VARCHAR(255) | NOT NULL |
 | `role` | VARCHAR(16) | NOT NULL, CHECK ∈ `advisor`, `admin` |
-| `password_hash` | VARCHAR(255) | NOT NULL |
+| `password_hash` | VARCHAR(255) | NOT NULL, bcrypt |
 | `active` | BOOLEAN | NOT NULL, DEFAULT true |
 | `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT now() |
 
@@ -179,11 +179,14 @@ Contract đầy đủ: **`ml-data/docs/M5_PREDICTION_BATCH.md` §4**. Bản ché
 | `action` | VARCHAR(64) | NOT NULL |
 | `entity` | VARCHAR(64) | NOT NULL |
 | `entity_id` | VARCHAR(128) | NULL — pseudonymous key khi entity là prediction |
-| `payload` | JSONB | NOT NULL, DEFAULT `{}` — **không chứa PII/secrets** |
+| `payload` | JSONB | NOT NULL, DEFAULT `{}` — actor fields as documented below |
 | `at` | TIMESTAMPTZ | NOT NULL, DEFAULT now() |
 
 - `INDEX (entity, entity_id)`, `INDEX (user_id, at)`.
 - Append-only. Mỗi lần truy cập prediction (list/chi tiết) phải ghi 1 dòng audit.
+- `login_success` and `login_failed` events use entity `auth` and record the
+  actor email, request IP, and reason code in `payload`. When the login lookup
+  identifies an account, `user_id` references that account.
 
 ---
 
@@ -254,7 +257,7 @@ student_key = sha256( "learnguard:prediction-batch.v1:{code_module}:{code_presen
 ### 9.2 PII policy
 
 1. DB backend **không chứa** `id_student` hay bất kỳ định danh thực nào — chỉ `student_key` (hash 16 hex).
-2. Không lưu prompt/response LLM, không log PII/secrets (DSN, password) vào `audit_logs` hay console.
+2. Audit payloads may include account identifiers and login IPs as specified in §6.7. Keep student PII, LLM prompts and responses, DSNs, passwords, and tokens out of audit logs and console output.
 3. Retention: predictions + audit giữ tối thiểu 1 học kỳ phục vụ audit; chính sách xóa cụ thể chốt khi triển khai M10.
 
 ---

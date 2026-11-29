@@ -34,7 +34,7 @@ def _database_available() -> bool:
 
 DB_AVAILABLE = _database_available()
 
-SETTINGS = BackendSettings(database_url=TEST_DATABASE_URL)
+SETTINGS = BackendSettings(auth_required=False, database_url=TEST_DATABASE_URL)
 
 
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")
@@ -190,7 +190,7 @@ class PredictionStatsEndpointTests(unittest.TestCase):
 
 class PredictionEndpointNoDbTests(unittest.TestCase):
     def test_503_without_database_url(self) -> None:
-        client = TestClient(create_app(BackendSettings()))
+        client = TestClient(create_app(BackendSettings(auth_required=False)))
         response = client.get("/predictions")
         self.assertEqual(response.status_code, 503)
 
@@ -199,14 +199,14 @@ class PredictionActivityNoDataTests(unittest.TestCase):
     """GET /predictions/.../activity: 503 oulad_data_not_configured."""
 
     def test_503_without_oulad_data_dir(self) -> None:
-        client = TestClient(create_app(BackendSettings()))
+        client = TestClient(create_app(BackendSettings(auth_required=False)))
         response = client.get("/predictions/AAA/2013J/abcdef0123456789/activity")
         self.assertEqual(response.status_code, 503)
         self.assertIn("oulad_data_not_configured", response.json()["detail"])
 
     def test_503_when_oulad_data_dir_missing(self) -> None:
         client = TestClient(
-            create_app(BackendSettings(oulad_data_dir="/nonexistent/oulad"))
+            create_app(BackendSettings(auth_required=False, oulad_data_dir="/nonexistent/oulad"))
         )
         response = client.get("/predictions/AAA/2013J/abcdef0123456789/activity")
         self.assertEqual(response.status_code, 503)
@@ -315,6 +315,7 @@ class PredictionActivityEndpointTests(unittest.TestCase):
         cls.client = TestClient(
             create_app(
                 BackendSettings(
+                    auth_required=False,
                     database_url=TEST_DATABASE_URL,
                     oulad_data_dir=OULAD_TEST_DATA_DIR,
                 )

@@ -43,6 +43,27 @@ Health check tại `http://127.0.0.1:8000/health`, tài liệu OpenAPI tự sinh
 python -m unittest discover -s tests -v
 ```
 
+## Authentication
+
+Set `DATABASE_URL` and a randomly generated `JWT_SECRET` of at least 32
+characters before starting the API. `JWT_EXPIRE_MINUTES` defaults to 480.
+
+- `POST /auth/login` takes `{"email": "...", "password": "..."}` and returns
+  `access_token`, `token_type` (`bearer`), `expires_in` (seconds), `role`, and
+  `display_name`. Invalid credentials return 401 with `INVALID_CREDENTIALS`.
+  The next attempt after `LOGIN_MAX_ATTEMPTS` failures (default 5) for the
+  same email and IP within `LOGIN_WINDOW_SECONDS` (default 900) returns 429
+  with `TOO_MANY_ATTEMPTS`. Each API process tracks its own attempts.
+- `GET /auth/me` returns `user_id`, `email`, `role`, and `display_name`.
+  Send `Authorization: Bearer <access_token>` on protected routes. A 401
+  has code `AUTH_REQUIRED`, `TOKEN_EXPIRED`, or `TOKEN_INVALID`.
+- Both roles have access to `/predictions*` and `/briefs*` including chat.
+  `/evaluations*` (including run and status) and `/audit-logs` require
+  `admin` and return 403 with `FORBIDDEN` for an advisor. Error bodies use
+  `{"detail": {"code": "...", "message": "..."}}`.
+- Public endpoints are `GET /health`, `GET /docs`, `GET /openapi.json`, and
+  `POST /auth/login`.
+
 ## LLM configuration
 
 Tạo file cấu hình một lần bằng PowerShell:
