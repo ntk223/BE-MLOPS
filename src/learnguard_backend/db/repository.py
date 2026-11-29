@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from sqlalchemy import case, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from learnguard_backend.db.entities import (
@@ -598,15 +599,44 @@ class SQLUserRepository:
 
     def find_by_email(self, email: str) -> UserRecord | None:
         with self._session_factory() as session:
-            rows = session.scalars(
-                select(User).where(func.lower(User.email) == email).limit(2)
-            ).all()
+            rows = session.scalars(self._by_email(email).limit(2)).all()
             return self._to_record(rows[0]) if len(rows) == 1 else None
+
+    @staticmethod
+    def _by_email(email: str):
+        return select(User).where(func.lower(User.email) == email)
 
     def get(self, user_id: int) -> UserRecord | None:
         with self._session_factory() as session:
             row = session.get(User, user_id)
             return self._to_record(row) if row is not None else None
+
+    def seed(self, accounts: Sequence[UserRecord], *, force: bool) -> dict[str, str]:
+        # A concurrent seed may insert an email between our SELECT and INSERT.
+        # Retry the whole transaction so the losing process can see the row.
+        for attempt in range(2):
+            results = {}
+            try:
+                with self._session_factory.begin() as session:
+                    for account in sorted(accounts, key=lambda account: account.email):
+                        existing = session.scalars(self._by_email(account.email)).one_or_none()
+                        if existing is None:
+                            session.add(User(
+                                email=account.email,
+                                full_name=account.full_name,
+                                role=account.role,
+                                password_hash=account.password_hash,
+                            ))
+                            results[account.email] = "created"
+                        elif force:
+                            existing.password_hash = account.password_hash
+                            results[account.email] = "updated"
+                        else:
+                            results[account.email] = "exists"
+                return results
+            except IntegrityError:
+                if attempt:
+                    raise
 
     def get_or_create_system_user(self) -> int:
         with self._session_factory() as session:

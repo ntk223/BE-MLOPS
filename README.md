@@ -64,6 +64,22 @@ characters before starting the API. `JWT_EXPIRE_MINUTES` defaults to 480.
 - Public endpoints are `GET /health`, `GET /docs`, `GET /openapi.json`, and
   `POST /auth/login`.
 
+### Seed test accounts
+
+With the database schema applied and `DATABASE_URL` set, provide
+`SEED_ADVISOR_EMAIL`, `SEED_ADVISOR_PASSWORD`, `SEED_ADMIN_EMAIL`, and
+`SEED_ADMIN_PASSWORD` through the environment. Passwords must contain at
+least 12 characters and fit within bcrypt's 72-byte limit. Set
+`SEED_ADVISOR_NAME` and `SEED_ADMIN_NAME` to customize the display names.
+
+```bash
+python -m learnguard_backend.seed_users
+```
+
+The command reports `created <email>` or `exists <email>`. Set
+`SEED_FORCE=true` to rotate an existing password and report
+`updated <email>`. Existing roles, names, and active flags are preserved.
+
 ## LLM configuration
 
 Tạo file cấu hình một lần bằng PowerShell:
