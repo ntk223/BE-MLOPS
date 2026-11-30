@@ -19,6 +19,9 @@ class BackendSettings:
     jwt_expire_minutes: int = 480
     login_max_attempts: int = 5
     login_window_seconds: int = 900
+    dev_user_id: int = 0
+    dev_user_email: str = ""
+    dev_user_role: str = ""
     llm_api_key: str | None = None
     llm_model: str = "gemini-3.8-flash"
     llm_api_base: str | None = None
@@ -110,6 +113,9 @@ class BackendSettings:
             jwt_expire_minutes=int(os.getenv("JWT_EXPIRE_MINUTES", "480")),
             login_max_attempts=int(os.getenv("LOGIN_MAX_ATTEMPTS", "5")),
             login_window_seconds=int(os.getenv("LOGIN_WINDOW_SECONDS", "900")),
+            dev_user_id=int(os.getenv("DEV_USER_ID", "") or "0"),
+            dev_user_email=os.getenv("DEV_USER_EMAIL", ""),
+            dev_user_role=os.getenv("DEV_USER_ROLE", ""),
             llm_api_key=os.getenv("LLM_API_KEY") or None,
             llm_model=os.getenv("LLM_MODEL", ""),
             llm_api_base=os.getenv("LLM_API_BASE") or None,

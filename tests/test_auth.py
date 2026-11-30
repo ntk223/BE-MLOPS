@@ -2,6 +2,7 @@
 
 import json
 import os
+import secrets
 import sqlite3
 import unittest
 from pathlib import Path
@@ -20,7 +21,7 @@ from learnguard_backend.settings import BackendSettings
 JWT_SECRET = "jwt-secret-for-tests-only-32-chars"
 ADVISOR_EMAIL = "advisor@example.test"
 ADMIN_EMAIL = "admin@example.test"
-PASSWORD = "fixture password 123"
+PASSWORD = secrets.token_urlsafe(18)
 
 
 class AuthDatabaseTestCase(unittest.TestCase):
@@ -45,7 +46,7 @@ class AuthDatabaseTestCase(unittest.TestCase):
             """)
 
 
-class AuthEndpointTests(AuthDatabaseTestCase):
+class AuthenticatedTestCase(AuthDatabaseTestCase):
     @classmethod
     def setUpClass(cls):
         cls.password_hash = bcrypt.using(rounds=4).hash(PASSWORD)
@@ -76,6 +77,7 @@ class AuthEndpointTests(AuthDatabaseTestCase):
     def bearer(self, email=ADVISOR_EMAIL):
         return {"Authorization": f"Bearer {self.login(email).json()['access_token']}"}
 
+class AuthEndpointTests(AuthenticatedTestCase):
     def test_login_and_me_contract(self):
         response = self.login(" ADVISOR@EXAMPLE.TEST ")
         self.assertEqual(response.status_code, 200, response.text)

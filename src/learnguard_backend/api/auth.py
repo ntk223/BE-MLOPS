@@ -44,6 +44,12 @@ def validate_auth_settings(settings: BackendSettings) -> None:
     for name in ("jwt_expire_minutes", "login_max_attempts", "login_window_seconds"):
         if getattr(settings, name) <= 0:
             raise ValueError(f"{name.upper()} must be greater than zero.")
+    if not settings.auth_required and (
+        not 0 < settings.dev_user_id < 2**63
+        or not settings.dev_user_email.strip()
+        or settings.dev_user_role not in USER_ROLES
+    ):
+        raise ValueError("Set DEV_USER_ID, DEV_USER_EMAIL, and DEV_USER_ROLE when AUTH_REQUIRED=false.")
 
 
 def normalize_email(email: str) -> str:
@@ -211,6 +217,23 @@ class AuthenticationService:
             raise _invalid_token()
         return _principal(user)
 
+    def dev_user(self) -> Principal:
+        user_id = self.settings.dev_user_id
+        email = self.settings.dev_user_email.strip()
+        role = self.settings.dev_user_role
+        if self.users is None:
+            # Filesystem-only routes can run in dev without a configured DB.
+            return Principal(user_id, email, cast(Role, role), email)
+        user = self.users.get(user_id)
+        if (
+            not _active_user(user)
+            or normalize_email(user.email) != normalize_email(email)
+            or user.role != role
+        ):
+            raise HTTPException(503, detail="dev_principal_not_configured (check DEV_USER settings)")
+        return _principal(user)
+
+
 class AuthenticationMiddleware:
     def __init__(self, app: ASGIApp, auth: AuthenticationService) -> None:
         self.app = app
@@ -231,12 +254,14 @@ class AuthenticationMiddleware:
         request = Request(scope)
         authorization = request.headers.get("Authorization")
         try:
-            if self.auth.settings.auth_required or authorization is not None or path == "/auth/me":
+            if self.auth.settings.auth_required or authorization is not None:
                 principal = await run_in_threadpool(self.auth.current_user, authorization)
-                route_group = path.lstrip("/").split("/", 1)[0]
-                if route_group in ADMIN_ROUTE_GROUPS and principal.role != "admin":
-                    raise auth_error(403, "FORBIDDEN", "Administrator access is required.")
-                request.state.principal = principal
+            else:
+                principal = await run_in_threadpool(self.auth.dev_user)
+            route_group = path.lstrip("/").split("/", 1)[0]
+            if route_group in ADMIN_ROUTE_GROUPS and principal.role != "admin":
+                raise auth_error(403, "FORBIDDEN", "Administrator access is required.")
+            request.state.principal = principal
         except HTTPException as exc:
             response = JSONResponse(
                 {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
@@ -244,6 +269,10 @@ class AuthenticationMiddleware:
             await response(scope, receive, send)
             return
         await self.app(scope, receive, send)
+
+
+def request_principal(request: Request) -> Principal:
+    return request.state.principal
 
 
 def _active_user(user: UserRecord | None) -> TypeGuard[UserRecord]:
