@@ -19,6 +19,9 @@ class BackendSettings:
     jwt_expire_minutes: int = 480
     login_max_attempts: int = 5
     login_window_seconds: int = 900
+    login_max_failures_per_email: int = 20
+    app_env: str = "development"
+    docs_enabled: bool = True
     dev_user_id: int = 0
     dev_user_email: str = ""
     dev_user_role: str = ""
@@ -113,6 +116,11 @@ class BackendSettings:
             jwt_expire_minutes=int(os.getenv("JWT_EXPIRE_MINUTES", "480")),
             login_max_attempts=int(os.getenv("LOGIN_MAX_ATTEMPTS", "5")),
             login_window_seconds=int(os.getenv("LOGIN_WINDOW_SECONDS", "900")),
+            login_max_failures_per_email=int(
+                os.getenv("LOGIN_MAX_FAILURES_PER_EMAIL", "20")
+            ),
+            app_env=os.getenv("APP_ENV", "") or "development",
+            docs_enabled=_read_bool("DOCS_ENABLED", default=True),
             dev_user_id=int(os.getenv("DEV_USER_ID", "") or "0"),
             dev_user_email=os.getenv("DEV_USER_EMAIL", ""),
             dev_user_role=os.getenv("DEV_USER_ROLE", ""),

@@ -39,7 +39,28 @@ class SeedUsersTests(AuthDatabaseTestCase):
                 "SELECT email, full_name, role, password_hash, active FROM users ORDER BY role"
             ).fetchall()
 
-    def test_seeding_is_idempotent_and_force_rotates_password_only(self):
+    def test_force_restores_role_name_and_active_flag(self):
+        self.assertEqual(self.run_seed().returncode, 0)
+        with sqlite3.connect(self.db_path) as db:
+            db.execute(
+                "UPDATE users SET role = 'admin', full_name = 'Changed', active = 0 "
+                "WHERE email = ?", (ADVISOR_EMAIL,),
+            )
+        changed = self.users()
+        result = self.run_seed()
+        self.assertEqual(result.stdout.splitlines(), [
+            f"exists {ADVISOR_EMAIL}", f"exists {ADMIN_EMAIL}",
+        ])
+        self.assertEqual(self.users(), changed)
+        result = self.run_seed(SEED_FORCE="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            f"updated {ADVISOR_EMAIL}", f"updated {ADMIN_EMAIL}",
+        ])
+        advisor = next(row for row in self.users() if row[0] == ADVISOR_EMAIL)
+        self.assertEqual((advisor[1], advisor[2], advisor[4]), ("Seeded Advisor", "advisor", 1))
+
+    def test_seeding_is_idempotent_and_force_rotates_password(self):
         result = self.run_seed()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [

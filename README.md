@@ -53,16 +53,29 @@ characters before starting the API. `JWT_EXPIRE_MINUTES` defaults to 480.
   `display_name`. Invalid credentials return 401 with `INVALID_CREDENTIALS`.
   The next attempt after `LOGIN_MAX_ATTEMPTS` failures (default 5) for the
   same email and IP within `LOGIN_WINDOW_SECONDS` (default 900) returns 429
-  with `TOO_MANY_ATTEMPTS`. Each API process tracks its own attempts.
+  with `TOO_MANY_ATTEMPTS` and a `Retry-After` header. Independently, after
+  `LOGIN_MAX_FAILURES_PER_EMAIL` failures (default 20) for one email from any
+  IP within the window, that email is locked for one window; each further
+  lockout doubles the duration (capped at 24 hours). Rate-limited requests
+  skip password verification and write at most one `login_failed` audit row
+  with reason `TOO_MANY_ATTEMPTS` per email per window.
+  Attempt counters live in process memory: they reset on restart and are
+  not shared between processes, so run a single uvicorn worker (the assumed
+  deployment) or the effective limits multiply by the worker count.
 - `GET /auth/me` returns `user_id`, `email`, `role`, and `display_name`.
   Send `Authorization: Bearer <access_token>` on protected routes. A 401
   has code `AUTH_REQUIRED`, `TOKEN_EXPIRED`, or `TOKEN_INVALID`.
-- Both roles have access to `/predictions*` and `/briefs*` including chat.
-  `/evaluations*` (including run and status) and `/audit-logs` require
-  `admin` and return 403 with `FORBIDDEN` for an advisor. Error bodies use
+- Advisors may use only `/auth*`, `/predictions*`, and `/briefs*` (including
+  chat); every other route group, including `/evaluations*` (run and status
+  too), `/audit-logs`, and any group added later, requires `admin` and
+  returns 403 with `FORBIDDEN` for an advisor. Error bodies use
   `{"detail": {"code": "...", "message": "..."}}`.
-- Public endpoints are `GET /health`, `GET /docs`, `GET /openapi.json`, and
-  `POST /auth/login`.
+- Public endpoints are `GET /health`, `GET /docs`, `GET /redoc`,
+  `GET /openapi.json`, and `POST /auth/login`. `DOCS_ENABLED` (default
+  `true` for development) controls the three documentation routes; set
+  `DOCS_ENABLED=false` in production so they return 404.
+- `APP_ENV` defaults to `development`. With `APP_ENV=production` the API
+  refuses to start when `AUTH_REQUIRED=false`.
 
 ### Seed test accounts
 
@@ -77,8 +90,9 @@ python -m learnguard_backend.seed_users
 ```
 
 The command reports `created <email>` or `exists <email>`. Set
-`SEED_FORCE=true` to rotate an existing password and report
-`updated <email>`. Existing roles, names, and active flags are preserved.
+`SEED_FORCE=true` to reset an existing account's password, role, display
+name, and active flag (reactivating it) and report `updated <email>`.
+Without `SEED_FORCE`, existing accounts are left untouched.
 
 ## LLM configuration
 

@@ -627,6 +627,9 @@ class SQLUserRepository:
                             results[account.email] = "created"
                         elif force:
                             existing.password_hash = account.password_hash
+                            existing.full_name = account.full_name
+                            existing.role = account.role
+                            existing.active = True
                             results[account.email] = "updated"
                         else:
                             results[account.email] = "exists"

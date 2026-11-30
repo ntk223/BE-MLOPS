@@ -1,6 +1,7 @@
 """Password authentication, JWT verification, and request authorization."""
 
 from dataclasses import dataclass
+from math import ceil
 from threading import Lock
 from time import monotonic, time
 from typing import TypeGuard, cast
@@ -24,10 +25,25 @@ JWT_ALGORITHM = "HS256"
 # A full-cost bcrypt hash for lookups that have no usable account hash.
 DUMMY_HASH = "$2b$12$VaIGH2CrxzKGEpgn55C.NewgOpOmC8wpXWRm3kD9fEE8UE4TtoRZq"
 PUBLIC_ROUTES = {
-    ("GET", "/health"), ("GET", "/docs"), ("GET", "/openapi.json"),
+    ("GET", "/health"), ("GET", "/docs"), ("GET", "/redoc"), ("GET", "/openapi.json"),
     ("POST", "/auth/login"),
 }
-ADMIN_ROUTE_GROUPS = {"evaluations", "audit-logs"}
+# Advisors may only use these route groups; admins may use every group.
+ADVISOR_ROUTE_GROUPS = {"auth", "predictions", "briefs"}
+MAX_EMAIL_LOCKOUT_SECONDS = 86400
+
+
+@dataclass
+class _EmailAttempts:
+    deadline: float
+    failures: int = 0
+    locked_until: float = 0.0
+    lockouts: int = 0
+    audited_until: float = 0.0
+
+    def expires(self, window: int) -> float:
+        lockout_memory = self.locked_until + window if self.lockouts else 0.0
+        return max(self.deadline, lockout_memory, self.audited_until)
 
 
 @dataclass(frozen=True)
@@ -41,7 +57,12 @@ class Principal:
 def validate_auth_settings(settings: BackendSettings) -> None:
     if settings.auth_required and len(settings.jwt_secret.strip()) < 32:
         raise ValueError("JWT_SECRET must be at least 32 characters when AUTH_REQUIRED=true.")
-    for name in ("jwt_expire_minutes", "login_max_attempts", "login_window_seconds"):
+    if settings.app_env.strip().lower() == "production" and not settings.auth_required:
+        raise ValueError("AUTH_REQUIRED=false is not allowed when APP_ENV=production.")
+    for name in (
+        "jwt_expire_minutes", "login_max_attempts", "login_window_seconds",
+        "login_max_failures_per_email",
+    ):
         if getattr(settings, name) <= 0:
             raise ValueError(f"{name.upper()} must be greater than zero.")
     if not settings.auth_required and (
@@ -101,20 +122,71 @@ class AuthenticationService:
         self._attempt_locks = tuple(Lock() for _ in range(64))
         self._failure_lock = Lock()
         self._failures: dict[tuple[str, str], tuple[float, int]] = {}
+        self._email_attempts: dict[str, _EmailAttempts] = {}
         self._next_cleanup = 0.0
 
-    def _failure_count(self, key: tuple[str, str], now: float) -> tuple[float, int]:
+    def _reserve_attempt(
+        self, key: tuple[str, str], now: float
+    ) -> tuple[float, int, _EmailAttempts, int]:
+        """Return the pair window and, when rate limited, a Retry-After in seconds.
+
+        An allowed attempt is counted against the email before password
+        verification so concurrent requests from many IPs cannot overshoot
+        the per-email threshold; a successful login gives it back.
+        """
+        window = self.settings.login_window_seconds
         with self._failure_lock:
             if now >= self._next_cleanup:
                 self._failures = {
                     key: attempt for key, attempt in self._failures.items()
                     if attempt[0] > now
                 }
-                self._next_cleanup = now + self.settings.login_window_seconds
+                self._email_attempts = {
+                    email: state for email, state in self._email_attempts.items()
+                    if state.expires(window) > now
+                }
+                self._next_cleanup = now + window
             deadline, count = self._failures.get(key, (0.0, 0))
             if deadline <= now:
-                return now + self.settings.login_window_seconds, 0
-            return deadline, count
+                deadline, count = now + window, 0
+
+            state = self._email_attempts.get(key[0])
+            if state is None or state.expires(window) <= now:
+                state = self._email_attempts[key[0]] = _EmailAttempts(now + window)
+            elif state.deadline <= now:
+                state.deadline, state.failures = now + window, 0
+
+            if state.locked_until > now:
+                return deadline, count, state, ceil(state.locked_until - now)
+            if state.failures >= self.settings.login_max_failures_per_email:
+                lockout = min(
+                    window * 2 ** min(state.lockouts, 32),
+                    max(window, MAX_EMAIL_LOCKOUT_SECONDS),
+                )
+                state.lockouts += 1
+                state.locked_until = now + lockout
+                state.deadline, state.failures = state.locked_until, 0
+                return deadline, count, state, ceil(lockout)
+            if count >= self.settings.login_max_attempts:
+                return deadline, count, state, ceil(deadline - now)
+            state.failures += 1
+            return deadline, count, state, 0
+
+    def _too_many_attempts(
+        self, state: _EmailAttempts, email: str, ip: str, retry_after: int, now: float
+    ) -> HTTPException:
+        with self._failure_lock:
+            audit = state.audited_until <= now
+            if audit:
+                state.audited_until = now + self.settings.login_window_seconds
+        if audit:
+            self._audit_login(None, email, ip, "TOO_MANY_ATTEMPTS")
+        return HTTPException(
+            429,
+            detail={"code": "TOO_MANY_ATTEMPTS",
+                    "message": "Too many login attempts. Try again later."},
+            headers={"Retry-After": str(max(retry_after, 1))},
+        )
 
     def login(self, email: str, password: str, ip: str) -> TokenResponse:
         if self.users is None or self.audit is None:
@@ -128,10 +200,10 @@ class AuthenticationService:
         key = (audit_email, ip)
 
         with self._attempt_locks[hash(key) % len(self._attempt_locks)]:
-            deadline, count = self._failure_count(key, monotonic())
-            if count >= self.settings.login_max_attempts:
-                self._audit_login(None, audit_email, ip, "TOO_MANY_ATTEMPTS")
-                raise auth_error(429, "TOO_MANY_ATTEMPTS", "Too many login attempts. Try again later.")
+            now = monotonic()
+            deadline, count, state, retry_after = self._reserve_attempt(key, now)
+            if retry_after:
+                raise self._too_many_attempts(state, audit_email, ip, retry_after, now)
 
             user = self.users.find_by_email(email) if valid_email else None
             password_matches = _verify_password(password, user)
@@ -141,6 +213,8 @@ class AuthenticationService:
                 self._audit_login(user, audit_email, ip, "INVALID_CREDENTIALS")
                 raise auth_error(401, "INVALID_CREDENTIALS", "Email or password is incorrect.")
 
+            with self._failure_lock:
+                state.failures = max(state.failures - 1, 0)
             principal = _principal(user)
             self._audit_login(user, audit_email, ip, "OK")
             return TokenResponse(
@@ -259,7 +333,7 @@ class AuthenticationMiddleware:
             else:
                 principal = await run_in_threadpool(self.auth.dev_user)
             route_group = path.lstrip("/").split("/", 1)[0]
-            if route_group in ADMIN_ROUTE_GROUPS and principal.role != "admin":
+            if principal.role != "admin" and route_group not in ADVISOR_ROUTE_GROUPS:
                 raise auth_error(403, "FORBIDDEN", "Administrator access is required.")
             request.state.principal = principal
         except HTTPException as exc:
