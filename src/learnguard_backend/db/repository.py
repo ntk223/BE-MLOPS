@@ -9,7 +9,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from sqlalchemy import case, func, select
+from sqlalchemy import Select, case, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from learnguard_backend.db.entities import (
@@ -32,6 +33,7 @@ from learnguard_backend.db.models import (
     DecisionRecord,
     LLMCallRecord,
     MLPredictionRecord,
+    UserRecord,
 )
 
 
@@ -504,6 +506,8 @@ class SQLBriefRepository:
         version: int,
         content: dict,
         citations: list[dict],
+        *,
+        created_by: int,
     ) -> BriefRecord:
         """Regenerate on the same brief row: version+1, content replaced and
         the brief returns to ``awaiting_review``."""
@@ -514,6 +518,7 @@ class SQLBriefRepository:
                 row.content = content
                 row.citations = citations
                 row.status = "awaiting_review"
+                row.created_by = created_by
                 row.created_at = func.now()
                 session.flush()
                 session.refresh(row)
@@ -573,38 +578,65 @@ class SQLLLMCallRepository:
 
 
 class SQLUserRepository:
-    """Minimal user lookup for unauthenticated decision writes.
-
-    TODO(M6 auth): replace the shared system principal with the
-    authenticated advisor from the request context.
-    """
-
-    SYSTEM_EMAIL = "system@learnguard.local"
+    """User accounts for authentication and test account provisioning."""
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
 
-    def get_or_create_system_user(self) -> int:
-        with self._session_factory() as session:
-            with session.begin():
-                existing = session.execute(
-                    select(User).where(User.email == self.SYSTEM_EMAIL)
-                ).scalar_one_or_none()
-                if existing is not None:
-                    return existing.user_id
-                row = User(
-                    email=self.SYSTEM_EMAIL,
-                    full_name="LearnGuard System (unauthenticated)",
-                    role="admin",
-                    # Unusable placeholder hash — this account cannot log in.
-                    password_hash="!no-login",
-                    active=True,
-                )
-                session.add(row)
-                session.flush()
-                session.refresh(row)
-                return row.user_id
+    @staticmethod
+    def _to_record(row: User) -> UserRecord:
+        return UserRecord(
+            user_id=row.user_id,
+            email=row.email,
+            full_name=row.full_name,
+            role=row.role,
+            password_hash=row.password_hash,
+            active=row.active,
+        )
 
+    def find_by_email(self, email: str) -> UserRecord | None:
+        with self._session_factory() as session:
+            rows = session.scalars(self._by_email(email).limit(2)).all()
+            return self._to_record(rows[0]) if len(rows) == 1 else None
+
+    @staticmethod
+    def _by_email(email: str) -> Select[tuple[User]]:
+        return select(User).where(func.lower(User.email) == email)
+
+    def get(self, user_id: int) -> UserRecord | None:
+        with self._session_factory() as session:
+            row = session.get(User, user_id)
+            return self._to_record(row) if row is not None else None
+
+    def seed(self, accounts: Sequence[UserRecord], *, force: bool) -> dict[str, str]:
+        # A concurrent seed may insert an email between our SELECT and INSERT.
+        # Retry the whole transaction so the losing process can see the row.
+        for attempt in range(2):
+            results = {}
+            try:
+                with self._session_factory.begin() as session:
+                    for account in sorted(accounts, key=lambda account: account.email):
+                        existing = session.scalars(self._by_email(account.email)).one_or_none()
+                        if existing is None:
+                            session.add(User(
+                                email=account.email,
+                                full_name=account.full_name,
+                                role=account.role,
+                                password_hash=account.password_hash,
+                            ))
+                            results[account.email] = "created"
+                        elif force:
+                            existing.password_hash = account.password_hash
+                            existing.full_name = account.full_name
+                            existing.role = account.role
+                            existing.active = True
+                            results[account.email] = "updated"
+                        else:
+                            results[account.email] = "exists"
+                return results
+            except IntegrityError:
+                if attempt:
+                    raise
 
 class SQLChatRepository:
     """Repository for managing advisor chat sessions and message turns."""
@@ -659,15 +691,20 @@ class SQLChatRepository:
     def get_or_create_active_session(
         self, session_data: ChatSessionRecord
     ) -> tuple[ChatSessionRecord, bool]:
-        """Atomically get existing active session or create a new one. Returns (record, created)."""
+        """Resume or create an active session for this account and prediction."""
         with self._session_factory() as session:
             with session.begin():
+                # Serialize session creation per owner on PostgreSQL.
+                session.execute(
+                    select(User.user_id).where(User.user_id == session_data.user_id).with_for_update()
+                )
                 existing = session.execute(
                     select(ChatSession)
                     .where(
                         ChatSession.code_module == session_data.code_module,
                         ChatSession.code_presentation == session_data.code_presentation,
                         ChatSession.student_key == session_data.student_key,
+                        ChatSession.user_id == session_data.user_id,
                         ChatSession.status == "active",
                     )
                     .order_by(ChatSession.updated_at.desc())

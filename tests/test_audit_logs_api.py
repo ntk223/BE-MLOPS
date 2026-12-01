@@ -10,7 +10,8 @@ from sqlalchemy import text
 
 from learnguard_backend.api.app import create_app
 from learnguard_backend.db.session import create_session_factory
-from learnguard_backend.settings import BackendSettings
+
+from dev_settings import demo_settings, dev_settings
 
 TEST_DATABASE_URL = "postgresql://learnguard:learnguard@localhost:5432/learnguard"
 
@@ -26,9 +27,6 @@ def _database_available() -> bool:
 
 
 DB_AVAILABLE = _database_available()
-
-SETTINGS = BackendSettings(database_url=TEST_DATABASE_URL)
-
 
 def _count(factory, action=None, entity=None) -> int:
     statement = "SELECT COUNT(*) FROM audit_logs WHERE 1=1"
@@ -54,7 +52,7 @@ def _one_of(factory, column: str) -> str:
 class AuditLogEndpointTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.client = TestClient(create_app(SETTINGS))
+        cls.client = TestClient(create_app(demo_settings(cls, TEST_DATABASE_URL)))
         cls.factory = create_session_factory(TEST_DATABASE_URL)
 
     def test_list_returns_contract_shape(self) -> None:
@@ -139,7 +137,7 @@ class AuditLogEndpointTests(unittest.TestCase):
 
 class AuditLogEndpointNoDbTests(unittest.TestCase):
     def test_503_without_database_url(self) -> None:
-        client = TestClient(create_app(BackendSettings()))
+        client = TestClient(create_app(dev_settings()))
         response = client.get("/audit-logs")
         self.assertEqual(response.status_code, 503)
         self.assertIn("database_not_configured", response.json()["detail"])

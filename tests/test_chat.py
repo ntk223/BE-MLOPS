@@ -33,7 +33,8 @@ from learnguard_backend.services.chat_context import (
     build_chat_context,
     format_system_message,
 )
-from learnguard_backend.settings import BackendSettings
+
+from dev_settings import dev_settings
 
 
 class FakeLLM:
@@ -484,7 +485,7 @@ class SQLChatRepositoryTests(unittest.TestCase):
 
 class ChatAPIRouteRegistrationTests(unittest.TestCase):
     def test_chat_routes_are_registered(self):
-        app = create_app(BackendSettings())
+        app = create_app(dev_settings())
         route_paths = [r.path for r in app.routes]
         self.assertIn("/briefs/chat/quick-prompts", route_paths)
         self.assertIn("/briefs/chat/sessions", route_paths)

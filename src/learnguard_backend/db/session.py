@@ -8,7 +8,7 @@ success and roll back on error.
 from collections.abc import Iterator
 from typing import Any
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from learnguard_backend.settings import BackendSettings
@@ -22,7 +22,10 @@ def create_session_factory(database_url: str) -> sessionmaker[Session]:
     """Construct an engine and a bound session factory."""
     if not database_url:
         raise ValueError("database_url is required (set DATABASE_URL).")
-    engine = create_engine(database_url, pool_pre_ping=True)
+    url = make_url(database_url)
+    if url.drivername == "postgresql":
+        url = url.set(drivername="postgresql+psycopg")
+    engine = create_engine(url, pool_pre_ping=True)
     return sessionmaker(bind=engine, expire_on_commit=False)
 
 
