@@ -158,7 +158,7 @@ class AdvisorBriefServiceTests(unittest.TestCase):
         )
         result = AdvisorBriefService(llm=FakeLLM(content)).generate("x", _sample_context())
 
-        self.assertEqual(result.status, STATUS_GENERATED)
+        self.assertEqual(result.status, STATUS_FALLBACK_REVIEW)
         assert result.draft is not None
         self.assertEqual(
             [r.text for r in result.draft.reasons], ["Reason hợp lệ."]

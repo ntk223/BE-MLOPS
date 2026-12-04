@@ -23,6 +23,19 @@ STATUS_GENERATED = "generated"
 STATUS_FALLBACK_REVIEW = "fallback_review"
 STATUS_UNAVAILABLE = "unavailable"
 
+PREDICTION_INSUFFICIENT_DATA = "insufficient_data"
+PREDICTION_MANUAL_REVIEW = "manual_review"
+PROVISIONAL_PREFIX = "[TẠM THỜI] "
+PROVISIONAL_NOTE = (
+    "Kết quả TẠM THỜI: dự đoán ở trạng thái manual_review, cố vấn phải xem "
+    "xét thủ công trước khi kết luận."
+)
+INSUFFICIENT_DATA_NOTE = (
+    "Không gọi mô hình AI: dự đoán ở trạng thái insufficient_data (thiếu dữ "
+    "liệu học tập/hành vi đầu vào) nên mọi phân tích tự động sẽ không có cơ sở. "
+    "Cố vấn cần kiểm tra dữ liệu học vụ hoặc liên hệ trực tiếp sinh viên."
+)
+
 BRIEF_SYSTEM_PROMPT = (
     "Bạn là trợ lý phân tích học vụ của LearnGuard, viết brief tiếng Việt cho "
     "CỐ VẤN học tập (brief KHÔNG BAO GIỜ được gửi trực tiếp cho sinh viên).\n"
@@ -75,6 +88,9 @@ class BriefGenerationResult:
     error_reason: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    # True when an llm_calls row is due (an attempt, or no LLM to attempt).
+    llm_attempted: bool = False
+    provisional: bool = False
 
 
 class BriefProvider(Protocol):
@@ -191,11 +207,21 @@ class AdvisorBriefService:
         """Build the minimal context, call the LLM, validate, and fallback.
 
         Never raises: any LLM/config/parse failure returns an explicit
-        ``fallback_review`` (or ``unavailable``) result without fabrication.
+        ``fallback_review`` result without fabrication. ``insufficient_data``
+        predictions never reach the LLM; ``manual_review`` output is marked
+        provisional.
         """
         if not context:
             return self.make_fallback(prediction_id, "missing_prediction_context")
+        if context.get("status") == PREDICTION_INSUFFICIENT_DATA:
+            return self.make_insufficient_data(prediction_id, context)
+        result = self._generate_with_llm(prediction_id, context)
+        result.llm_attempted = True
+        return self.mark_provisional(result, context)
 
+    def _generate_with_llm(
+        self, prediction_id: int | str, context: dict[str, Any]
+    ) -> BriefGenerationResult:
         allowed_evidence = self._evidence_from_context(context)
         llm_context = {
             key: value for key, value in context.items() if key != "allowed_evidence"
@@ -227,7 +253,7 @@ class AdvisorBriefService:
             return self.make_fallback(
                 prediction_id,
                 f"llm_not_configured ({type(exc).__name__})",
-                status=STATUS_UNAVAILABLE,
+                context=context,
             )
 
         try:
@@ -248,7 +274,7 @@ class AdvisorBriefService:
                 exc,
             )
             result = self.make_fallback(
-                prediction_id, f"llm_error ({type(exc).__name__})"
+                prediction_id, f"llm_error ({type(exc).__name__})", context=context
             )
             result.model_name = getattr(llm, "model_name", None)
             return result
@@ -259,7 +285,9 @@ class AdvisorBriefService:
 
         draft = self._parse_draft(getattr(response, "content", None))
         if draft is None:
-            result = self.make_fallback(prediction_id, "llm_response_not_parseable")
+            result = self.make_fallback(
+                prediction_id, "llm_response_not_parseable", context=context
+            )
             result.model_name = getattr(response, "model", None)
             result.latency_ms = getattr(response, "latency_ms", None)
             result.cost_usd = getattr(response, "cost_usd", None)
@@ -268,21 +296,13 @@ class AdvisorBriefService:
             return result
 
         draft.evidence = allowed_evidence
-        ungrounded = self.validate_citations(draft, allowed_evidence)
-        if ungrounded:
-            before = len(draft.reasons)
-            draft.reasons = [
-                reason
-                for reason in draft.reasons
-                if not (set(reason.evidence_features) & set(ungrounded))
-            ]
-            draft.limitations.append(
-                f"Đã gỡ {before - len(draft.reasons)} reason trích dẫn feature "
-                "không có trong dữ liệu đầu vào: " + ", ".join(ungrounded)
-            )
+        removed = self.remove_ungrounded_reasons(
+            draft, {evidence.feature_name for evidence in allowed_evidence}
+        )
 
         return BriefGenerationResult(
-            status=STATUS_GENERATED,
+            status=STATUS_FALLBACK_REVIEW if removed else STATUS_GENERATED,
+            error_reason="ungrounded_reasons_removed" if removed else None,
             draft=draft,
             model_name=getattr(response, "model", None),
             latency_ms=getattr(response, "latency_ms", None),
@@ -304,22 +324,52 @@ class AdvisorBriefService:
             )
         return sorted(cited - allowed)
 
+    def remove_ungrounded_reasons(
+        self, draft: AdvisorBriefDraft, allowed: set[str]
+    ) -> int:
+        """Drop reasons that cite nothing or cite a feature that was not
+        supplied, and say so in ``limitations``. Returns the number removed."""
+        kept = [
+            reason
+            for reason in draft.reasons
+            if reason.evidence_features and set(reason.evidence_features) <= allowed
+        ]
+        removed = len(draft.reasons) - len(kept)
+        if not removed:
+            return 0
+        unknown = sorted(
+            {name for reason in draft.reasons for name in reason.evidence_features}
+            - allowed
+        )
+        draft.reasons = kept
+        note = (
+            f"Đã gỡ {removed} reason không trích dẫn hoặc trích dẫn feature "
+            "không có trong dữ liệu đầu vào"
+        )
+        draft.limitations.append(note + (": " + ", ".join(unknown) if unknown else "."))
+        return removed
+
     def make_fallback(
         self,
         prediction_id: int | str,
         reason: str,
         status: str = STATUS_FALLBACK_REVIEW,
+        context: dict[str, Any] | None = None,
     ) -> BriefGenerationResult:
-        """Explicit fallback/unavailable state with no fabricated analysis."""
+        """Explicit fallback/unavailable state with no model inference. With a
+        ``context`` the summary also restates the prediction data by rule."""
+        summary = (
+            "Hệ thống chưa tạo được bản phân tích tự động cho sinh viên này. "
+            "Vui lòng xem dữ liệu dự đoán (risk score, top signals) và tự "
+            "đánh giá trước khi quyết định hỗ trợ."
+        )
+        if context:
+            summary += " " + self._rule_based_facts(context)
         draft = AdvisorBriefDraft(
-            summary=(
-                "Hệ thống chưa tạo được bản phân tích tự động cho sinh viên này. "
-                "Vui lòng xem dữ liệu dự đoán (risk score, top signals) và tự "
-                "đánh giá trước khi quyết định hỗ trợ."
-            ),
+            summary=summary,
             reasons=[],
             evidence=[],
-            support_template_ids=[],
+            support_template_ids=["support_advisor_followup"] if context else [],
             limitations=[
                 f"Không tạo được brief bằng LLM (lý do: {reason}).",
                 "Nội dung dưới đây không có suy luận từ mô hình; advisor cần "
@@ -327,6 +377,51 @@ class AdvisorBriefService:
             ],
         )
         return BriefGenerationResult(status=status, draft=draft, error_reason=reason)
+
+    def make_not_configured(
+        self, prediction_id: int | str, context: dict[str, Any]
+    ) -> BriefGenerationResult:
+        """Rule-based brief when no LLM is configured."""
+        if context.get("status") == PREDICTION_INSUFFICIENT_DATA:
+            return self.make_insufficient_data(prediction_id, context)
+        result = self.make_fallback(prediction_id, "llm_not_configured", context=context)
+        result.llm_attempted = True
+        return self.mark_provisional(result, context)
+
+    def make_insufficient_data(
+        self, prediction_id: int | str, context: dict[str, Any]
+    ) -> BriefGenerationResult:
+        """Status gate: no LLM call and no score restated; explain why."""
+        result = self.make_fallback(prediction_id, PREDICTION_INSUFFICIENT_DATA)
+        assert result.draft is not None
+        result.draft.summary = INSUFFICIENT_DATA_NOTE
+        result.draft.support_template_ids = ["support_advisor_followup"]
+        return result
+
+    @staticmethod
+    def mark_provisional(
+        result: BriefGenerationResult, context: dict[str, Any]
+    ) -> BriefGenerationResult:
+        if context.get("status") == PREDICTION_MANUAL_REVIEW and result.draft:
+            result.provisional = True
+            result.draft.summary = PROVISIONAL_PREFIX + result.draft.summary
+            result.draft.limitations.insert(0, PROVISIONAL_NOTE)
+        return result
+
+    @staticmethod
+    def _rule_based_facts(context: dict[str, Any]) -> str:
+        facts = [f"Dữ liệu theo quy tắc: trạng thái {context.get('status')}"]
+        score, threshold = context.get("risk_score"), context.get("threshold")
+        if isinstance(score, (int, float)) and isinstance(threshold, (int, float)):
+            facts.append(f"risk score {score:.2f} (ngưỡng {threshold:.2f})")
+        signals = [
+            str(signal.get("feature_name"))
+            for signal in context.get("top_signals") or []
+            if signal.get("feature_name")
+        ][:3]
+        if signals:
+            facts.append("tín hiệu chính: " + ", ".join(signals))
+        return "; ".join(facts) + "."
 
     # ------------------------------------------------------------------
     # Internals
