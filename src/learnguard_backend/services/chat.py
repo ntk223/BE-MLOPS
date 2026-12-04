@@ -30,9 +30,12 @@ from learnguard_backend.services.briefs import (
     AdvisorBriefService,
     BriefEvidence,
     BriefGenerationResult,
-    BriefReason,
+    _is_filled_text,
+    _is_text,
+    _is_text_list,
     _observed_for,
     _parse_json_object,
+    parse_brief_payload,
 )
 from learnguard_backend.services.chat_context import (
     _estimate_tokens,
@@ -490,12 +493,12 @@ class AdvisorChatService:
         messages.append({"role": "user", "content": user_message})
 
         logger.info(
-            "[AdvisorChat.reply] Generating reply for session %s (intent: %s, raw_history: %d msgs, safe_window: %d msgs, prompt: %r)",
+            "[AdvisorChat.reply] Generating reply for session %s (intent: %s, raw_history: %d msgs, safe_window: %d msgs, prompt_len: %d chars)",
             session_id,
             intent,
             len(history),
             len(safe_history),
-            user_message[:80],
+            len(user_message),
         )
 
         # Dynamic max_tokens limit based on intent
@@ -519,22 +522,23 @@ class AdvisorChatService:
                 temperature=1.0,
                 response_format={"type": "json_object"},
             )
-            raw_content = getattr(response, "content", "")
-            raw_reply = str(raw_content) if raw_content is not None and not hasattr(raw_content, "_mock_return_value") else ""
+            raw_content = getattr(response, "content", None)
+            raw_reply = raw_content if isinstance(raw_content, str) else ""
             model_name = getattr(response, "model", None) or getattr(active_llm, "model_name", "unknown")
             usage = getattr(response, "usage", None)
-            total_tokens = getattr(usage, "total_tokens", 0) if usage and not hasattr(usage, "_mock_return_value") else 0
+            total_tokens = getattr(usage, "total_tokens", 0)
+            total_tokens = total_tokens if isinstance(total_tokens, int) else 0
             logger.info(
                 "[AdvisorChat.reply SUCCESS] Model '%s' replied (total_tokens: %d, raw_len: %d chars)",
                 model_name,
                 total_tokens,
                 len(raw_reply),
             )
-        except Exception as exc:  # Degrade gracefully, never 500
-            logger.exception(
-                "[AdvisorChat.reply ERROR] Failed to generate AI reply for session %s: %s",
+        except Exception as exc:  # noqa: BLE001 — degrade gracefully, never 500
+            logger.error(
+                "[AdvisorChat.reply ERROR] Failed to generate AI reply for session %s (%s)",
                 session_id,
-                exc,
+                type(exc).__name__,
             )
             reply_text = (
                 f"Trợ lý tạm thời không thể kết nối tới mô hình AI ({type(exc).__name__}). "
@@ -545,20 +549,16 @@ class AdvisorChatService:
             return provisional + reply_text, [], 0, "fallback"
 
         # Structured Output parsing & 100% precise cited evidence extraction
-        parsed = _parse_json_object(raw_reply)
-        stripped = raw_reply.strip()
-        if not stripped or (
-            stripped.startswith("{")
-            and (parsed is None or not str(parsed.get("direct_answer") or "").strip())
-        ):
+        valid, parsed = _parse_chat_reply(raw_reply)
+        if not valid:
             record("validation_failed", model_name, response)
             return provisional + INVALID_REPLY_TEXT, [], total_tokens, "fallback"
         call_status = "ok"
         cited_evidence: list[dict[str, Any]] = []
 
-        if isinstance(parsed, dict) and "direct_answer" in parsed:
-            direct_ans = str(parsed.get("direct_answer", "")).strip()
-            next_step = str(parsed.get("next_step_suggestion", "")).strip()
+        if parsed is not None:
+            direct_ans = parsed["direct_answer"].strip()
+            next_step = parsed.get("next_step_suggestion", "").strip()
             cited_features_raw = parsed.get("cited_features", [])
 
             if next_step and next_step not in direct_ans:
@@ -566,11 +566,11 @@ class AdvisorChatService:
             else:
                 reply_text = direct_ans
 
-            if intent != "casual" and isinstance(cited_features_raw, list):
+            if intent != "casual":
                 top_signals = prediction_ctx.get("top_signals", [])
                 features = prediction_ctx.get("features", {})
                 for item in cited_features_raw:
-                    feat_key = str(item).strip()
+                    feat_key = item.strip()
                     if not feat_key:
                         continue
                     matched = next(
@@ -742,16 +742,23 @@ class AdvisorChatService:
         llm: Any = None
         response: Any = None
         failure: str | None = None
-        parsed: dict[str, Any] | None = None
+        content: Any = None
         try:
             llm = self._llm_service()
             logger.info("[AdvisorChat.finalize] Calling LLM model '%s'...", getattr(llm, "model_name", "unknown"))
             response = llm.complete(messages, temperature=1.0)
-            content_str = getattr(response, "content", None)
-            logger.info("[AdvisorChat.finalize] Raw output received: %s", (content_str or "")[:200])
-            parsed = _parse_json_object(content_str)
-        except Exception as exc:
-            logger.exception("[AdvisorChat.finalize ERROR] Failed to synthesize brief for session %s: %s", session_id, exc)
+            content = getattr(response, "content", None)
+            logger.info(
+                "[AdvisorChat.finalize] Output received for session %s (%d chars)",
+                session_id,
+                len(content) if isinstance(content, str) else 0,
+            )
+        except Exception as exc:  # noqa: BLE001 — degrade gracefully, never 500
+            logger.error(
+                "[AdvisorChat.finalize ERROR] Failed to synthesize brief for session %s (%s)",
+                session_id,
+                type(exc).__name__,
+            )
             failure = f"llm_error ({type(exc).__name__})"
 
         call = _llm_call_record(
@@ -760,16 +767,22 @@ class AdvisorChatService:
             started_at,
             response,
         )
-        if not parsed or not str(parsed.get("summary") or "").strip():
+        draft = parse_brief_payload(content)
+        if draft is None:
             result = briefs.make_fallback(
                 session_id, failure or "llm_response_not_parseable", context=raw_prediction
             )
         else:
-            draft = self._synthesized_draft(parsed, features, allowed_features)
-            removed = briefs.remove_ungrounded_reasons(
-                draft, {name for reason in draft.reasons for name in reason.evidence_features
-                        if _is_allowed_citation(name, allowed_features)}
-            )
+            cited = {name for reason in draft.reasons for name in reason.evidence_features}
+            grounded = {name for name in cited if _is_allowed_citation(name, allowed_features)}
+            removed = briefs.remove_ungrounded_reasons(draft, grounded)
+            draft.evidence = [
+                BriefEvidence(feature_name=name, observed_value=_observed_for(name, features))
+                for name in dict.fromkeys(
+                    name for reason in draft.reasons for name in reason.evidence_features
+                )
+            ]
+            draft.support_template_ids = draft.support_template_ids or ["support_advisor_followup"]
             result = BriefGenerationResult(
                 status=STATUS_FALLBACK_REVIEW if removed else STATUS_GENERATED,
                 error_reason="ungrounded_reasons_removed" if removed else None,
@@ -783,50 +796,26 @@ class AdvisorChatService:
         result.llm_attempted = True
         return briefs.mark_provisional(result, raw_prediction)
 
-    @staticmethod
-    def _synthesized_draft(
-        parsed: dict[str, Any],
-        features: dict[str, Any],
-        allowed_features: set[str],
-    ) -> AdvisorBriefDraft:
-        summary = str(parsed["summary"])
-        reasons_raw = parsed.get("reasons")
-        reasons: list[BriefReason] = []
-        evidence_list: list[BriefEvidence] = []
-        cited_names: set[str] = set()
-
-        for r in reasons_raw if isinstance(reasons_raw, list) else []:
-            if not isinstance(r, dict):
-                continue
-            text = str(r.get("text") or "")
-            raw_features = r.get("evidence_features")
-            ev_feats = [f for f in (raw_features if isinstance(raw_features, list) else []) if isinstance(f, str)]
-            if text:
-                reasons.append(BriefReason(text=text, evidence_features=ev_feats))
-                for vf in ev_feats:
-                    if vf not in cited_names and _is_allowed_citation(vf, allowed_features):
-                        cited_names.add(vf)
-                        evidence_list.append(
-                            BriefEvidence(
-                                feature_name=vf,
-                                observed_value=_observed_for(vf, features),
-                            )
-                        )
-
-        suggestions = [
-            str(s) for s in parsed.get("support_suggestions") or [] if isinstance(s, str)
-        ]
-        limitations = [
-            str(lim) for lim in parsed.get("limitations") or [] if isinstance(lim, str)
-        ]
-
-        return AdvisorBriefDraft(
-            summary=summary,
-            reasons=reasons,
-            evidence=evidence_list,
-            support_template_ids=suggestions or ["support_advisor_followup"],
-            limitations=limitations,
-        )
+def _parse_chat_reply(raw: str) -> tuple[bool, dict[str, Any] | None]:
+    """``(valid, structured)``: ``structured`` is ``None`` for a plain-text
+    reply. Any JSON reply must match the structured reply shape."""
+    stripped = raw.strip()
+    if not stripped or not _is_text(stripped):
+        return False, None
+    try:
+        payload = json.loads(stripped)
+    except (ValueError, RecursionError):
+        payload = _parse_json_object(stripped)
+        if not stripped.startswith("{") and (payload is None or "direct_answer" not in payload):
+            return True, None
+    if not (
+        isinstance(payload, dict)
+        and _is_filled_text(payload.get("direct_answer"))
+        and _is_text(payload.get("next_step_suggestion", ""))
+        and _is_text_list(payload.get("cited_features", []))
+    ):
+        return False, None
+    return True, payload
 
 
 def _is_allowed_citation(name: str, allowed_features: set[str]) -> bool:

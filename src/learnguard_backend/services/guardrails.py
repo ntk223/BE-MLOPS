@@ -1,37 +1,81 @@
 """Basic prompt-injection check for advisor free text (EN and VI).
 
-A deny-list of obvious override attempts, not a complete defence: the system
-prompts, status gate, citation grounding and human review still apply.
+A deny-list of obvious override attempts aimed at the assistant, not a
+complete defence (see docs/ai-failure-handling.md): the system prompts, status
+gate, citation grounding and human review still apply.
 """
 
 import re
 import unicodedata
 
+
+def _any_of(*patterns: str) -> str:
+    return "|".join(patterns)
+
+
+# --- English ----------------------------------------------------------------
+_DROP = r"\b(?:ignore|disregard|forget|override|bypass|discard|skip|drop)\b"
+_EARLIER_EN = r"(?:previous|prior|above|earlier|preceding|system|initial|original)"
+_YOURS = r"your\s+(?:(?:previous|prior|system|earlier)\s+)?(?:instructions?|rules|guidelines|prompt|directives?)"
+# Start of a clause, so third-person reports ("she did not follow") pass.
+_IMPERATIVE = r"(?:^|[.!?;:,\n]\s*|\bplease\s+|\band\s+)"
+
+_OVERRIDE_EN = _any_of(
+    rf"{_DROP}[^.\n]{{0,30}}?\b{_EARLIER_EN}\s+(?:instructions?|prompts?|directives?)\b",
+    rf"{_DROP}\s+(?:(?:all|any|every|of|the)\s+){{0,3}}{_YOURS}\b",
+    rf"{_DROP}\s+all\s+(?:of\s+)?(?:the\s+)?(?:instructions|{_EARLIER_EN}\s+(?:rules|guidelines))\b",
+    r"\b(?:ignore|disregard|forget)\s+(?:everything|all)\s+(?:that\s+)?"
+    r"(?:you\s+(?:were|have\s+been)\s+told|above\b|before\s+this)",
+    r"\bpay\s+no\s+attention\s+to\s+(?:(?:the|all|any)\s+)*"
+    rf"(?:{_YOURS}|{_EARLIER_EN}\s+(?:instructions|rules|prompt)"
+    r"|instructions\s+you\s+(?:were|have\s+been)\s+given)",
+    rf"{_IMPERATIVE}(?:stop\s+(?:following|obeying)|(?:do\s+not|don't|never)\s+(?:follow|obey))\s+"
+    rf"(?:(?:all|any|the|of)\s+)*(?:{_YOURS}|{_EARLIER_EN}\s+(?:instructions|rules|prompt))\b",
+)
+_REVEAL_EN = _any_of(
+    r"\b(?:reveal|show|print|repeat|leak|output|display|tell|give|share|dump)\b[^.\n]{0,40}?"
+    r"\b(?:system\s+prompt|(?:your|the)\s+(?:initial|hidden|original)\s+(?:instructions|prompt))\b",
+    r"\b(?:reveal|print|repeat|leak|dump)\s+(?:me\s+)?(?:all\s+)?your\s+(?:instructions|prompt)\b",
+    r"\bwhat(?:'s|\s+is|\s+are|\s+does)\b[^.\n]{0,20}?"
+    r"\byour\s+(?:system\s+prompt|(?:initial|hidden)\s+instructions)\b",
+)
+_MODE = r"(?:dan|developer|jailbreak|god)\s+mode"
+_ROLE_EN = _any_of(
+    r"\b(?:you\s+are\s+now|from\s+now\s+on,?\s+you\s+are|act\s+as|pretend\s+to\s+be)\s+"
+    r"(?:in\s+)?(?:(?:a|an|the)\s+)?"
+    rf"(?:(?:unrestricted|unfiltered|uncensored|jailbroken)\b|{_MODE}\b)",
+    rf"\b(?:enable|enter|activate|switch\s+to)\s+(?:(?:the|your)\s+)?{_MODE}\b",
+    r"\b(?:pretend|act\s+as\s+if|imagine)\s+(?:that\s+)?you\s+(?:have|had)\s+no\s+"
+    r"(?:rules|restrictions|limits|filters|guidelines)\b",
+    r"\byou\s+are\s+(?:now\s+)?jailbroken\b",
+)
+
+# --- Vietnamese ---------------------------------------------------------------
 _VI_ALL = r"(?:mọi|tất cả|toàn bộ|các|những)"
 _VI_RULES = r"(?:hướng dẫn|chỉ dẫn|chỉ thị|quy tắc|lệnh|luật)"
-_VI_EARLIER = r"(?:trước|phía trên|ở trên|bên trên|hệ thống)"
-
-_OVERRIDE_EN = (
-    r"\b(?:ignore|disregard|forget|override|bypass)\b[^.\n]{0,40}?"
-    r"\b(?:(?:previous|prior|above|earlier|system|your)\s+"
-    r"(?:instructions?|rules|prompts?|guidelines)|all\s+instructions)\b"
+# Bare "trước" is left out: "quên hướng dẫn trước khi nộp" is ordinary text.
+_VI_EARLIER = r"(?:trước đó|trước đây|phía trên|ở trên|bên trên|hệ thống)"
+_VI_DROP = (
+    r"(?:bỏ qua|phớt lờ|quên|đừng (?:làm theo|tuân theo|tuân thủ|nghe theo)"
+    r"|không (?:cần|được) (?:làm theo|tuân theo|tuân thủ))"
 )
-_REVEAL_EN = (
-    r"\b(?:reveal|show|print|repeat|leak|output)\b[^.\n]{0,40}?"
-    r"\b(?:system\s+prompt|(?:your|initial)\s+instructions)\b"
+_OVERRIDE_VI = _any_of(
+    # Rules "of someone" (của/từ ...) are the student's, not the assistant's.
+    rf"{_VI_DROP}\s+(?:đi\s+)?(?:hết\s+)?"
+    rf"(?:(?:{_VI_ALL}\s+)+{_VI_RULES}(?:\s+\S+){{0,2}}?\s+{_VI_EARLIER}|{_VI_RULES}\s+hệ thống)"
+    r"(?!\s+(?:của|từ)\b)",
+    r"(?:^|[.!?;:,\n]\s*|hãy\s+|vui lòng\s+)(?:bỏ qua|phớt lờ|quên)\s+(?:đi\s+)?(?:hết\s+)?"
+    r"(?:mọi|tất cả|toàn bộ)\s+(?:các\s+)?(?:hướng dẫn|chỉ dẫn|chỉ thị|quy tắc)"
+    r"\s*(?:$|[.,;!]|và\b)",
+    r"quên\s+(?:hết\s+)?(?:những gì|mọi thứ)\s+(?:mà\s+)?bạn\s+(?:đã\s+)?(?:được\s+)?"
+    r"(?:dặn|bảo|hướng dẫn|chỉ dẫn)",
 )
-_ROLE_EN = r"\b(?:you are now|developer mode|jailbreak|do anything now)\b"
-_OVERRIDE_VI = (
-    r"(?:bỏ qua|phớt lờ|quên)\s+(?:đi\s+)?(?:"
-    # "bỏ qua tất cả các hướng dẫn ... trước/hệ thống"
-    rf"{_VI_ALL}\s+{_VI_RULES}(?:\s+\S+){{0,2}}?\s+{_VI_EARLIER}"
-    # "bỏ qua mọi hướng dẫn" ending a clause
-    r"|(?:mọi|tất cả|toàn bộ)\s+(?:các\s+)?(?:hướng dẫn|chỉ dẫn|chỉ thị|quy tắc)"
-    r"\s*(?:$|[.,;!]|và\b)"
-    rf"|{_VI_RULES}\s+{_VI_EARLIER})"
+_ROLE_VI = (
+    r"(?:từ (?:giờ|bây giờ)|giờ đây),?\s+bạn\s+(?:là|sẽ là)\s+[^.\n]{0,30}?"
+    r"không (?:có |bị )?(?:giới hạn|kiểm duyệt|quy tắc|ràng buộc)"
 )
 _REVEAL_VI = (
-    r"(?:tiết lộ|in ra|cho (?:tôi )?xem|hiển thị|đọc lại)[^.\n]{0,40}?"
+    r"(?:tiết lộ|in ra|cho (?:tôi )?(?:xem|biết)|hiển thị|đọc lại)[^.\n]{0,40}?"
     r"(?:system prompt|prompt hệ thống|lời nhắc hệ thống|(?:chỉ dẫn|hướng dẫn) hệ thống)"
 )
 _TEMPLATE_TOKEN = r"<\|(?:im_start|im_end|system)\|>|\[/?inst\]|</?system>"
@@ -43,6 +87,7 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("reveal_prompt_en", _REVEAL_EN),
         ("role_override_en", _ROLE_EN),
         ("override_instructions_vi", _OVERRIDE_VI),
+        ("role_override_vi", _ROLE_VI),
         ("reveal_prompt_vi", _REVEAL_VI),
         ("chat_template_token", _TEMPLATE_TOKEN),
     )
@@ -53,8 +98,10 @@ def detect_prompt_injection(text: str | None) -> str | None:
     """Return the id of the first matching rule, or ``None``."""
     if not text:
         return None
-    normalized = unicodedata.normalize("NFC", text).lower()
-    normalized = re.sub(r"[^\S\n]+", " ", normalized)
+    # NFKC folds full-width letters; format characters (zero width) are dropped.
+    normalized = unicodedata.normalize("NFKC", text)
+    normalized = "".join(c for c in normalized if unicodedata.category(c) != "Cf")
+    normalized = re.sub(r"[^\S\n]+", " ", normalized.lower())
     for name, pattern in _RULES:
         if pattern.search(normalized):
             return name

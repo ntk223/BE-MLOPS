@@ -97,9 +97,9 @@ class BriefProvider(Protocol):
     def generate(self, context: dict[str, Any]) -> AdvisorBriefDraft: ...
 
 
-def _parse_json_object(raw: str | None) -> dict[str, Any] | None:
+def _parse_json_object(raw: Any) -> dict[str, Any] | None:
     """Defensively parse a JSON object out of an LLM text response."""
-    if not raw:
+    if not isinstance(raw, str) or not raw:
         return None
     text = raw.strip()
     start = text.find("{")
@@ -108,9 +108,63 @@ def _parse_json_object(raw: str | None) -> dict[str, Any] | None:
         return None
     try:
         payload = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def _is_text(value: Any) -> bool:
+    """A string the database and the JSON response can both carry."""
+    if not isinstance(value, str) or "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _is_filled_text(value: Any) -> bool:
+    return _is_text(value) and bool(value.strip())
+
+
+def _is_text_list(value: Any) -> bool:
+    return isinstance(value, list) and all(_is_text(item) for item in value)
+
+
+def parse_brief_payload(content: Any) -> AdvisorBriefDraft | None:
+    """Validate the whole LLM brief response; ``None`` for any invalid shape.
+
+    ``reasons``, ``evidence_features``, ``support_suggestions`` and
+    ``limitations`` may be omitted, but a present value must have its type.
+    """
+    payload = content if isinstance(content, dict) else _parse_json_object(content)
+    if payload is None or not _is_filled_text(payload.get("summary")):
+        return None
+    raw_reasons = payload.get("reasons", [])
+    support = payload.get("support_suggestions", [])
+    limitations = payload.get("limitations", [])
+    if not (
+        isinstance(raw_reasons, list)
+        and _is_text_list(support)
+        and _is_text_list(limitations)
+    ):
+        return None
+    reasons: list[BriefReason] = []
+    for item in raw_reasons:
+        if not isinstance(item, dict) or not _is_filled_text(item.get("text")):
+            return None
+        features = item.get("evidence_features", [])
+        if not _is_text_list(features):
+            return None
+        reasons.append(BriefReason(text=item["text"], evidence_features=list(features)))
+    return AdvisorBriefDraft(
+        summary=payload["summary"],
+        reasons=reasons,
+        evidence=[],
+        support_template_ids=list(support),
+        limitations=list(limitations),
+    )
 
 
 def _observed_for(feature_name: str, features: dict[str, Any]) -> Any:
@@ -245,10 +299,10 @@ class AdvisorBriefService:
         try:
             llm = self._llm_service()
         except Exception as exc:  # noqa: BLE001 — degrade, never 500
-            logger.exception(
-                "[AdvisorBrief.generate ERROR] LLM not configured for prediction '%s': %s",
+            logger.error(
+                "[AdvisorBrief.generate ERROR] LLM not configured for prediction '%s' (%s)",
                 prediction_id,
-                exc,
+                type(exc).__name__,
             )
             return self.make_fallback(
                 prediction_id,
@@ -268,10 +322,10 @@ class AdvisorBriefService:
                 getattr(response, "latency_ms", None),
             )
         except Exception as exc:  # noqa: BLE001 — degrade, never 500
-            logger.exception(
-                "[AdvisorBrief.generate ERROR] LLM error for prediction '%s': %s",
+            logger.error(
+                "[AdvisorBrief.generate ERROR] LLM error for prediction '%s' (%s)",
                 prediction_id,
-                exc,
+                type(exc).__name__,
             )
             result = self.make_fallback(
                 prediction_id, f"llm_error ({type(exc).__name__})", context=context
@@ -283,7 +337,7 @@ class AdvisorBriefService:
         prompt_tokens = getattr(usage, "prompt_tokens", None)
         completion_tokens = getattr(usage, "completion_tokens", None)
 
-        draft = self._parse_draft(getattr(response, "content", None))
+        draft = parse_brief_payload(getattr(response, "content", None))
         if draft is None:
             result = self.make_fallback(
                 prediction_id, "llm_response_not_parseable", context=context
@@ -460,48 +514,3 @@ class AdvisorBriefService:
             seen.add(name)
             evidence.append(BriefEvidence(feature_name=name, observed_value=value))
         return evidence
-
-    def _parse_draft(self, content: Any) -> AdvisorBriefDraft | None:
-        payload = content if isinstance(content, dict) else _parse_json_object(content)
-        if payload is None:
-            return None
-        summary = payload.get("summary")
-        if not isinstance(summary, str) or not summary.strip():
-            return None
-
-        reasons: list[BriefReason] = []
-        raw_reasons = payload.get("reasons")
-        for item in raw_reasons if isinstance(raw_reasons, list) else []:
-            if not isinstance(item, dict):
-                continue
-            text = item.get("text")
-            if not isinstance(text, str) or not text.strip():
-                continue
-            raw_features = item.get("evidence_features")
-            evidence_features = [
-                name
-                for name in (raw_features if isinstance(raw_features, list) else [])
-                if isinstance(name, str)
-            ]
-            reasons.append(BriefReason(text=text, evidence_features=evidence_features))
-
-        raw_support = payload.get("support_suggestions")
-        support = [
-            item
-            for item in (raw_support if isinstance(raw_support, list) else [])
-            if isinstance(item, str)
-        ]
-        raw_limitations = payload.get("limitations")
-        limitations = [
-            item
-            for item in (raw_limitations if isinstance(raw_limitations, list) else [])
-            if isinstance(item, str)
-        ]
-
-        return AdvisorBriefDraft(
-            summary=summary,
-            reasons=reasons,
-            evidence=[],
-            support_template_ids=support,
-            limitations=limitations,
-        )
