@@ -288,7 +288,7 @@ def _database_available() -> bool:
 
 DB_AVAILABLE = _database_available()
 
-SETTINGS = BackendSettings(database_url=TEST_DATABASE_URL)
+SETTINGS = BackendSettings(auth_enabled=False, database_url=TEST_DATABASE_URL)
 
 
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")

@@ -13,8 +13,12 @@ from __future__ import annotations
 
 import json
 import logging
+from hashlib import sha256
+from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
+from time import perf_counter
+from learnguard_backend.db.models import LLMCallRecord
 
 from learnguard_backend.db.models import ChatMessageRecord
 from learnguard_backend.services.briefs import (
@@ -346,6 +350,16 @@ def prune_history_to_fit_token_budget(
     return selected
 
 
+def chat_provenance() -> dict[str, str]:
+    template = CHAT_SYSTEM_PROMPT + STRUCTURED_OUTPUT_PROMPT + json.dumps(INTENT_DIRECTIVES, sort_keys=True, ensure_ascii=False)
+    try:
+        guidelines = Path(__file__).with_name('advisor_guidelines.md').read_bytes()
+    except OSError:
+        guidelines = b''
+    return {'prompt_sha256': sha256(template.encode()).hexdigest(),
+            'guidelines_sha256': sha256(guidelines).hexdigest()}
+
+
 class AdvisorChatService:
     """Orchestrates advisor Q&A interactions grounded in student prediction context."""
 
@@ -389,6 +403,7 @@ class AdvisorChatService:
         user_message: str,
         history: list[ChatMessageRecord],
         context: dict[str, Any],
+        on_call: Callable[[LLMCallRecord], None] | None = None,
     ) -> tuple[str, list[dict[str, Any]], int, str]:
         """Generate a contextual reply to the advisor.
 
@@ -464,12 +479,13 @@ class AdvisorChatService:
             intent,
             len(history),
             len(safe_history),
-            user_message[:80],
+            "[content omitted]",
         )
 
         # Dynamic max_tokens limit based on intent
         max_tokens_budget = DYNAMIC_MAX_TOKENS.get(intent, 450)
 
+        started = perf_counter()
         try:
             llm = self._llm_service()
             active_llm = llm
@@ -508,7 +524,20 @@ class AdvisorChatService:
                 "Tuy nhiên, bạn có thể xem trực tiếp các chỉ số đặc trưng (SHAP signals) "
                 "và biểu đồ hoạt động tuần 1-4 trên thẻ hồ sơ sinh viên."
             )
+            if on_call:
+                on_call(LLMCallRecord(None, None, getattr(self._llm, 'model_name', 'unknown'),
+                    int((perf_counter() - started) * 1000), 'api_error'))
             return reply_text, [], 0, "fallback"
+
+        if on_call:
+            on_call(LLMCallRecord(None, None, str(model_name),
+                int(getattr(response, 'latency_ms', None) or (perf_counter() - started) * 1000), 'ok' if raw_reply.strip() else 'validation_failed',
+                cost_usd=getattr(response, 'cost_usd', None),
+                prompt_tokens=getattr(usage, 'prompt_tokens', None),
+                completion_tokens=getattr(usage, 'completion_tokens', None)))
+
+        if not raw_reply.strip():
+            return 'Trợ lý chưa tạo được phản hồi hợp lệ. Cố vấn vui lòng kiểm tra dữ liệu và thử lại.', [], total_tokens, 'fallback'
 
         # Structured Output parsing & 100% precise cited evidence extraction
         parsed = _parse_json_object(raw_reply)
@@ -627,6 +656,7 @@ class AdvisorChatService:
         session_id: int,
         history: list[ChatMessageRecord],
         context: dict[str, Any],
+        on_call: Callable[[LLMCallRecord], None] | None = None,
     ) -> AdvisorBriefDraft:
         """Synthesize the conversation into an official AdvisorBriefDraft."""
         if "prediction" in context:
@@ -676,21 +706,33 @@ class AdvisorChatService:
             len(history),
         )
 
+        started = perf_counter()
+        response = None
         try:
             llm = self._llm_service()
             logger.info("[AdvisorChat.finalize] Calling LLM model '%s'...", getattr(llm, "model_name", "unknown"))
             response = llm.complete(messages, temperature=1.0)
             content_str = getattr(response, "content", None)
-            logger.info("[AdvisorChat.finalize] Raw output received: %s", (content_str or "")[:200])
+            logger.info("[AdvisorChat.finalize] Output length: %s", len(content_str or ""))
             parsed = _parse_json_object(content_str)
         except Exception as exc:
             logger.exception("[AdvisorChat.finalize ERROR] Failed to synthesize brief for session %s: %s", session_id, exc)
             parsed = None
 
+        if on_call:
+            usage = getattr(response, 'usage', None)
+            on_call(LLMCallRecord(None, None, str(getattr(response, 'model', None) or 'chat_synthesizer'),
+                int(getattr(response, 'latency_ms', None) or (perf_counter() - started) * 1000),
+                'ok' if parsed else ('validation_failed' if response else 'api_error'),
+                cost_usd=getattr(response, 'cost_usd', None),
+                prompt_tokens=getattr(usage, 'prompt_tokens', None),
+                completion_tokens=getattr(usage, 'completion_tokens', None)))
+
         if not parsed or not isinstance(parsed, dict):
             # Fallback draft if synthesis fails
             return AdvisorBriefDraft(
                 summary="Bản thảo tổng hợp từ phiên trao đổi cố vấn.",
+                generation_status='fallback_review',
                 reasons=[
                     BriefReason(
                         text="Tổng hợp dựa trên các câu hỏi và phân tích trong phiên hỏi đáp.",

@@ -15,6 +15,8 @@ ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 class BackendSettings:
     database_url: str = ""
     jwt_secret: str = ""
+    auth_enabled: bool = True
+    jwt_ttl_minutes: int = 60
     llm_api_key: str | None = None
     llm_model: str = "gemini-3.8-flash"
     llm_api_base: str | None = None
@@ -102,6 +104,8 @@ class BackendSettings:
                 os.getenv("DATABASE_URL") or os.getenv("LEARNGUARD_PG_DSN", "")
             ),
             jwt_secret=os.getenv("JWT_SECRET", ""),
+            auth_enabled=os.getenv("AUTH_ENABLED", "true").lower() != "false",
+            jwt_ttl_minutes=int(os.getenv("JWT_TTL_MINUTES", "60")),
             llm_api_key=os.getenv("LLM_API_KEY") or None,
             llm_model=os.getenv("LLM_MODEL", ""),
             llm_api_base=os.getenv("LLM_API_BASE") or None,

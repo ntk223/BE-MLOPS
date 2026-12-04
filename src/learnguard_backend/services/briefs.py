@@ -12,6 +12,8 @@ instead of fabricating content (status mapping: LLM OK + clean citations ->
 
 import json
 import logging
+from hashlib import sha256
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -40,7 +42,19 @@ BRIEF_SYSTEM_PROMPT = (
     "thích, theo đúng schema:\n"
     '{"summary": str, "reasons": [{"text": str, "evidence_features": [str]}], '
     '"support_suggestions": [str], "limitations": [str]}'
+    '\nKhông biến SHAP hoặc dự báo thành kết luận nhân quả. Không suy diễn động cơ, '
+    'năng lực, tâm lý, phẩm chất hay hoàn cảnh cá nhân. Fail/Withdrawn là nhãn proxy, '
+    'không xác nhận nguyên nhân hoặc nhu cầu hỗ trợ. Chỉ đề xuất cho cố vấn xem xét; '
+    'không quyết định can thiệp hoặc tự gửi thông báo. Nêu rõ dữ liệu thiếu và độ bất định.'
 )
+
+
+def brief_prompt():
+    path = Path(__file__).with_name('advisor_guidelines.md')
+    guidelines = path.read_text(encoding='utf-8')
+    prompt = BRIEF_SYSTEM_PROMPT + '\nHƯỚNG DẪN CỐ VẤN (cùng bộ hướng dẫn với chatbot):\n' + guidelines
+    return prompt, {'prompt_sha256': sha256(prompt.encode()).hexdigest(),
+                    'guidelines_sha256': sha256(guidelines.encode()).hexdigest()}
 
 
 @dataclass(frozen=True)
@@ -63,6 +77,7 @@ class AdvisorBriefDraft:
     evidence: list[BriefEvidence]
     support_template_ids: list[str]
     limitations: list[str] = field(default_factory=list)
+    generation_status: str = STATUS_GENERATED
 
 
 @dataclass
@@ -75,6 +90,7 @@ class BriefGenerationResult:
     error_reason: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    provenance: dict[str, str] | None = None
 
 
 class BriefProvider(Protocol):
@@ -196,12 +212,17 @@ class AdvisorBriefService:
         if not context:
             return self.make_fallback(prediction_id, "missing_prediction_context")
 
+        try:
+            prompt, provenance = brief_prompt()
+        except OSError:
+            return self.make_fallback(prediction_id, 'advisor_guidelines_unavailable')
+
         allowed_evidence = self._evidence_from_context(context)
         llm_context = {
             key: value for key, value in context.items() if key != "allowed_evidence"
         }
         messages = [
-            {"role": "system", "content": BRIEF_SYSTEM_PROMPT},
+            {"role": "system", "content": prompt},
             {
                 "role": "user",
                 "content": (
@@ -289,6 +310,7 @@ class AdvisorBriefService:
             cost_usd=getattr(response, "cost_usd", None),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            provenance=provenance,
         )
 
     def validate_citations(

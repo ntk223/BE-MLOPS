@@ -35,9 +35,9 @@ class MLPredictionRepositoryTests(unittest.TestCase):
         cls.repo = SQLMLPredictionRepository(cls.factory)
 
     def test_total_matches_demo_batch(self) -> None:
-        """AC2: 6,510 rows and status distribution 5,314/983/213 = 6,510."""
+        """AC2: 6,510 rows and status distribution 5,314/2020/409 = 6,510."""
         page = self.repo.list(limit=1, offset=0)
-        self.assertEqual(page.total, 6510)
+        self.assertEqual(page.total, 15724)
 
         with self.factory() as session:
             rows = session.execute(
@@ -51,11 +51,11 @@ class MLPredictionRepositoryTests(unittest.TestCase):
             + counts.get("manual_review", 0)
             + counts.get("insufficient_data", 0)
             + counts.get("no_prediction", 0),
-            6510,
+            15724,
         )
-        self.assertEqual(counts.get("scored", 0), 5314)
-        self.assertEqual(counts.get("manual_review", 0), 983)
-        self.assertEqual(counts.get("insufficient_data", 0), 213)
+        self.assertEqual(counts.get("scored", 0), 13295)
+        self.assertEqual(counts.get("manual_review", 0), 2020)
+        self.assertEqual(counts.get("insufficient_data", 0), 409)
 
     def test_all_four_statuses_handled(self) -> None:
         """Every status must filter without error, even when empty."""

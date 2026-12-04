@@ -11,7 +11,7 @@ from learnguard_backend.settings import BackendSettings
 class HealthEndpointTests(unittest.TestCase):
     def setUp(self) -> None:
         # Defaults: no DATABASE_URL / JWT_SECRET / LLM_API_KEY configured.
-        self.client = TestClient(create_app(BackendSettings()))
+        self.client = TestClient(create_app(BackendSettings(auth_enabled=False)))
 
     def test_health_returns_ok(self) -> None:
         response = self.client.get("/health")
@@ -31,6 +31,7 @@ class HealthEndpointTests(unittest.TestCase):
 
     def test_health_reports_configured_dependencies(self) -> None:
         settings = BackendSettings(
+            auth_enabled=False,
             database_url="postgresql://localhost/learnguard",
             llm_api_key="test-key",
         )
@@ -46,7 +47,7 @@ class HealthEndpointTests(unittest.TestCase):
 
 class ErrorContractTests(unittest.TestCase):
     def test_unknown_route_returns_json_detail(self) -> None:
-        client = TestClient(create_app(BackendSettings()))
+        client = TestClient(create_app(BackendSettings(auth_enabled=False)))
 
         response = client.get("/does-not-exist")
 

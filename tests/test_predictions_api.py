@@ -34,7 +34,7 @@ def _database_available() -> bool:
 
 DB_AVAILABLE = _database_available()
 
-SETTINGS = BackendSettings(database_url=TEST_DATABASE_URL)
+SETTINGS = BackendSettings(auth_enabled=False, database_url=TEST_DATABASE_URL)
 
 
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")
@@ -56,9 +56,9 @@ class PredictionEndpointTests(unittest.TestCase):
         scores = [item["risk_score"] for item in body["items"]]
         self.assertEqual(scores, sorted(scores, reverse=True))
 
-    def test_total_is_6510(self) -> None:
+    def test_total_matches_sql_seed(self) -> None:
         body = self.client.get("/predictions", params={"limit": 1}).json()
-        self.assertEqual(body["total"], 6510)
+        self.assertEqual(body["total"], 15724)
 
     def test_null_label_serializes_to_null(self) -> None:
         """AC4: insufficient_data rows -> predicted_label is JSON null."""
@@ -119,7 +119,7 @@ class PredictionStatsEndpointTests(unittest.TestCase):
         cls.client = TestClient(create_app(SETTINGS))
 
     def test_stats_shape_and_demo_numbers(self) -> None:
-        """Contract shape + the real demo-batch distribution (300 rows)."""
+        """Contract shape + the checked-in SQL seed distribution."""
         response = self.client.get("/predictions/stats")
         self.assertEqual(response.status_code, 200)
         body = response.json()
@@ -134,23 +134,23 @@ class PredictionStatsEndpointTests(unittest.TestCase):
                 "above_threshold",
             },
         )
-        self.assertEqual(body["flagged_total"], 300)
-        self.assertEqual(body["scored"], 250)
-        self.assertEqual(body["insufficient_data"], 10)
-        self.assertEqual(body["manual_review"], 40)
+        self.assertEqual(body["flagged_total"], 15724)
+        self.assertEqual(body["scored"], 13295)
+        self.assertEqual(body["insufficient_data"], 409)
+        self.assertEqual(body["manual_review"], 2020)
         self.assertEqual(body["no_prediction"], 0)
-        self.assertEqual(body["above_threshold"], 129)
+        self.assertEqual(body["above_threshold"], 5596)
 
     def test_status_filter_narrows_flagged_total_only(self) -> None:
         """flagged_total is after filters; the 4 card numbers do not move."""
         body = self.client.get(
             "/predictions/stats", params={"status": "scored"}
         ).json()
-        self.assertEqual(body["flagged_total"], 250)
+        self.assertEqual(body["flagged_total"], 13295)
         # Cards still show the full distribution (frontend renders 4 cards).
-        self.assertEqual(body["scored"], 250)
-        self.assertEqual(body["insufficient_data"], 10)
-        self.assertEqual(body["manual_review"], 40)
+        self.assertEqual(body["scored"], 13295)
+        self.assertEqual(body["insufficient_data"], 409)
+        self.assertEqual(body["manual_review"], 2020)
         self.assertEqual(body["no_prediction"], 0)
 
     def test_code_module_filter_returns_smaller_subset(self) -> None:
@@ -190,7 +190,7 @@ class PredictionStatsEndpointTests(unittest.TestCase):
 
 class PredictionEndpointNoDbTests(unittest.TestCase):
     def test_503_without_database_url(self) -> None:
-        client = TestClient(create_app(BackendSettings()))
+        client = TestClient(create_app(BackendSettings(auth_enabled=False)))
         response = client.get("/predictions")
         self.assertEqual(response.status_code, 503)
 
@@ -199,14 +199,14 @@ class PredictionActivityNoDataTests(unittest.TestCase):
     """GET /predictions/.../activity: 503 oulad_data_not_configured."""
 
     def test_503_without_oulad_data_dir(self) -> None:
-        client = TestClient(create_app(BackendSettings()))
+        client = TestClient(create_app(BackendSettings(auth_enabled=False)))
         response = client.get("/predictions/AAA/2013J/abcdef0123456789/activity")
         self.assertEqual(response.status_code, 503)
         self.assertIn("oulad_data_not_configured", response.json()["detail"])
 
     def test_503_when_oulad_data_dir_missing(self) -> None:
         client = TestClient(
-            create_app(BackendSettings(oulad_data_dir="/nonexistent/oulad"))
+            create_app(BackendSettings(auth_enabled=False, oulad_data_dir="/nonexistent/oulad"))
         )
         response = client.get("/predictions/AAA/2013J/abcdef0123456789/activity")
         self.assertEqual(response.status_code, 503)
@@ -315,6 +315,7 @@ class PredictionActivityEndpointTests(unittest.TestCase):
         cls.client = TestClient(
             create_app(
                 BackendSettings(
+            auth_enabled=False,
                     database_url=TEST_DATABASE_URL,
                     oulad_data_dir=OULAD_TEST_DATA_DIR,
                 )

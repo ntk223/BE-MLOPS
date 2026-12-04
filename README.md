@@ -1,6 +1,6 @@
 # LearnGuard Backend
 
-Git repository riêng cho M6 API, M7 persistence, M8 advisor brief và phần audit/observability được gọi từ API. FastAPI app factory và health route đã chạy được; các module nghiệp vụ còn là contract/TODO.
+Git repository riêng cho M6 API, M7 persistence, M8 advisor brief và phần audit/observability được gọi từ API. FastAPI phục vụ predictions, Advisor Brief, chat, review/feedback, audit và evaluation; login/JWT/RBAC được bật mặc định. Xem [hướng dẫn cấu hình và kiểm chứng](docs/IMPROVEMENTS.md).
 
 ## Boundaries
 
@@ -19,7 +19,7 @@ Git repository riêng cho M6 API, M7 persistence, M8 advisor brief và phần au
 - `src/learnguard_backend/observability.py`: audit, request metrics và run summary contracts.
 - `src/learnguard_backend/settings.py`: backend-only runtime configuration.
 
-Controllers nghiệp vụ (auth, predictions, briefs) đang để TODO/`NotImplementedError`. Xem `TODO.md` cho thứ tự triển khai. Chưa có Dockerfile hoặc Compose chạy được.
+Auth cần JWT_SECRET ngẫu nhiên ít nhất 32 ký tự và tài khoản tạo bằng CLI. Prediction/brief/chat endpoints có kiểm soát truy cập; audit và evaluation dành cho admin. Chưa có Dockerfile cho toàn bộ stack.
 
 Hợp đồng schema database giữa data pipeline và backend (ingest `prediction-batch.v1`, schema bảng, enums, chính sách PII) định nghĩa tại [`docs/DB_CONTRACT.md`](docs/DB_CONTRACT.md).
 

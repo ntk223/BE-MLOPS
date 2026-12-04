@@ -32,6 +32,7 @@ from learnguard_backend.db.models import (
     DecisionRecord,
     LLMCallRecord,
     MLPredictionRecord,
+    UserRecord,
 )
 
 
@@ -92,7 +93,7 @@ class MLPredictionRepository(Protocol):
         status: str | None = None,
         code_module: str | None = None,
         code_presentation: str | None = None,
-        threshold: float = 0.6,
+        threshold: float | None = None,
     ) -> PredictionStats: ...
 
 
@@ -214,7 +215,7 @@ class SQLMLPredictionRepository:
         status: str | None = None,
         code_module: str | None = None,
         code_presentation: str | None = None,
-        threshold: float = 0.6,
+        threshold: float | None = None,
     ) -> PredictionStats:
         """Aggregate counts for the dashboard stat cards (no pagination).
 
@@ -266,7 +267,7 @@ class SQLMLPredictionRepository:
             select(MLPrediction)
             .where(
                 MLPrediction.status == "scored",
-                MLPrediction.risk_score >= threshold,
+                MLPrediction.risk_score >= (MLPrediction.threshold if threshold is None else threshold),
                 *scope_filters,
             )
             .subquery()
@@ -449,6 +450,13 @@ class SQLBriefRepository:
             row = session.get(Brief, brief_id)
             return self._to_record(row) if row is not None else None
 
+    def latest(self, code_module: str, code_presentation: str, student_key: str) -> BriefRecord | None:
+        with self._session_factory() as session:
+            row = session.scalar(select(Brief).where(Brief.code_module == code_module,
+                Brief.code_presentation == code_presentation, Brief.student_key == student_key)
+                .order_by(Brief.version.desc(), Brief.brief_id.desc()).limit(1))
+            return self._to_record(row) if row is not None else None
+
     def get_active(
         self, code_module: str, code_presentation: str, student_key: str
     ) -> BriefRecord | None:
@@ -573,16 +581,34 @@ class SQLLLMCallRepository:
 
 
 class SQLUserRepository:
-    """Minimal user lookup for unauthenticated decision writes.
-
-    TODO(M6 auth): replace the shared system principal with the
-    authenticated advisor from the request context.
-    """
+    """User lookup and provisioning; system identity is only used in explicit offline mode."""
 
     SYSTEM_EMAIL = "system@learnguard.local"
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
+
+    @staticmethod
+    def _record(row: User) -> UserRecord:
+        return UserRecord(row.user_id, row.email, row.full_name, row.role, row.password_hash, row.active)
+
+    def get_by_email(self, email: str) -> UserRecord | None:
+        with self._session_factory() as session:
+            row = session.scalar(select(User).where(User.email == email))
+            return self._record(row) if row else None
+
+    def get_by_id(self, user_id: int) -> UserRecord | None:
+        with self._session_factory() as session:
+            row = session.get(User, user_id)
+            return self._record(row) if row else None
+
+    def create(self, record: UserRecord) -> UserRecord:
+        with self._session_factory() as session, session.begin():
+            row = User(email=record.email, full_name=record.full_name, role=record.role,
+                       password_hash=record.password_hash, active=record.active)
+            session.add(row)
+            session.flush()
+            return self._record(row)
 
     def get_or_create_system_user(self) -> int:
         with self._session_factory() as session:
@@ -668,6 +694,7 @@ class SQLChatRepository:
                         ChatSession.code_module == session_data.code_module,
                         ChatSession.code_presentation == session_data.code_presentation,
                         ChatSession.student_key == session_data.student_key,
+                        ChatSession.user_id == session_data.user_id,
                         ChatSession.status == "active",
                     )
                     .order_by(ChatSession.updated_at.desc())
@@ -770,6 +797,12 @@ class SQLChatRepository:
                 session.refresh(row)
                 return self._to_message_record(row)
 
+    def recent_messages(self, session_id: int, limit: int = 20) -> list[ChatMessageRecord]:
+        with self._session_factory() as session:
+            rows = session.scalars(select(ChatMessage).where(ChatMessage.session_id == session_id)
+                .order_by(ChatMessage.created_at.desc(), ChatMessage.message_id.desc()).limit(limit)).all()
+            return [self._to_message_record(row) for row in reversed(rows)]
+
     def list_messages(
         self, session_id: int, limit: int = 100, offset: int = 0
     ) -> list[ChatMessageRecord]:
@@ -777,7 +810,7 @@ class SQLChatRepository:
             rows = session.execute(
                 select(ChatMessage)
                 .where(ChatMessage.session_id == session_id)
-                .order_by(ChatMessage.created_at.asc())
+                .order_by(ChatMessage.created_at.asc(), ChatMessage.message_id.asc())
                 .limit(limit)
                 .offset(offset)
             ).scalars()

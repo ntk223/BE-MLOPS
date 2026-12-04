@@ -12,7 +12,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from learnguard_backend.api.auth import AuthenticationService, current_user
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -52,7 +54,7 @@ from learnguard_backend.services.briefs import (
     AdvisorBriefService,
     build_context,
 )
-from learnguard_backend.services.chat import AdvisorChatService
+from learnguard_backend.services.chat import AdvisorChatService, chat_provenance
 from learnguard_backend.services.chat_context import (
     build_chat_context,
     resolve_feature_semantics,
@@ -201,16 +203,24 @@ class BriefOut(BaseModel):
     latency_ms: int | None = None
     created_at: str | None = None
     edited_at: str | None = None  # set after an advisor edit (content.edited_at)
+    review_status: str = 'awaiting_review'
 
 
 class BriefDecisionRequestBody(BaseModel):
     decision: str  # accepted | rejected (validated in-route for a 400)
+    feedback: str | None = Field(default=None, max_length=4000)
 
 
 class BriefDecisionOut(BaseModel):
     brief_id: int
     decision: str
     decided_at: str
+    feedback: str | None = None
+
+
+class LoginBody(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=1, max_length=1024)
 
 
 class ChatSessionCreateRequest(BaseModel):
@@ -420,6 +430,8 @@ def _overall_status(summary: dict[str, int]) -> str:
         return "fail"
     if summary.get("warn", 0) > 0:
         return "warn"
+    if summary.get("pass", 0) == 0:
+        return "skipped"
     return "pass"
 
 
@@ -514,10 +526,37 @@ def create_app(
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
+    bearer = HTTPBearer(auto_error=False)
+    auth_service = None
+
+    def get_auth():
+        nonlocal auth_service
+        if not settings.database_url or len(settings.jwt_secret) < 32 or settings.jwt_ttl_minutes <= 0:
+            raise HTTPException(503, 'authentication_not_configured')
+        if auth_service is None:
+            auth_service = AuthenticationService(SQLUserRepository(_session_factory), settings.jwt_secret, settings.jwt_ttl_minutes)
+        return auth_service
+
+    async def require_advisor(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
+        current_user.set(None)
+        if request.url.path in {'/health', '/auth/login'} or not settings.auth_enabled:
+            return
+        if credentials is None:
+            raise HTTPException(401, 'authentication_required', headers={'WWW-Authenticate': 'Bearer'})
+        roles = {'admin'} if request.url.path.startswith(('/evaluations', '/audit-logs')) else {'advisor', 'admin'}
+        try:
+            user = get_auth().require_role(credentials.credentials, roles)
+        except PermissionError as exc:
+            raise HTTPException(403, 'role_not_allowed') from exc
+        except ValueError as exc:
+            raise HTTPException(401, 'invalid_or_expired_token', headers={'WWW-Authenticate': 'Bearer'}) from exc
+        current_user.set(user)
+
     app = FastAPI(
         title=API_TITLE,
         description=API_DESCRIPTION,
         version=__version__,
+        dependencies=[Depends(require_advisor)],
     )
     app.state.settings = settings
 
@@ -539,6 +578,26 @@ def create_app(
     _session_factory: sessionmaker[Session] | None = None
     if settings.database_url:
         _session_factory = get_session_factory(settings)
+
+    @app.post('/auth/login', tags=['auth'])
+    def login(body: LoginBody):
+        try:
+            user = get_auth().authenticate(body.email, body.password)
+        except ValueError as exc:
+            SQLAuditLogRepository(_session_factory).append(_audit_event('login_failed', None, {'reason': 'invalid_credentials'}, entity='user'))
+            raise HTTPException(401, 'invalid_credentials') from exc
+        SQLAuditLogRepository(_session_factory).append(_audit_event('login', str(user.user_id), {}, entity='user', user_id=user.user_id))
+        return {'access_token': get_auth().create_access_token(user), 'token_type': 'bearer',
+                'expires_in': settings.jwt_ttl_minutes * 60, 'role': user.role, 'display_name': user.full_name}
+
+    def actor_id(user_repo):
+        user = current_user.get()
+        return user.user_id if user is not None else user_repo.get_or_create_system_user()
+
+    def require_session_access(session):
+        user = current_user.get()
+        if user is not None and user.role != 'admin' and session.user_id != user.user_id:
+            raise HTTPException(403, 'chat_session_forbidden')
 
     def _repositories() -> tuple[
         SQLMLPredictionRepository, SQLAuditLogRepository
@@ -846,6 +905,14 @@ def create_app(
 
     # Declared BEFORE /predictions/{code_module}/... so the literal
     # "stats" segment is never captured by a path parameter.
+    @app.get('/predictions/{code_module}/{code_presentation}/{student_key}/brief', response_model=BriefOut | None, tags=['advisor'])
+    def latest_brief(code_module: str, code_presentation: str, student_key: str):
+        brief_repo, _, _, _ = _brief_repositories()
+        row = brief_repo.latest(code_module, code_presentation, student_key)
+        _, audit_repo = _repositories()
+        audit_repo.append(_audit_event('brief_read', str(row.brief_id) if row else None, {}, entity='brief'))
+        return _to_brief_out(row) if row else None
+
     @app.get(
         "/predictions/stats",
         response_model=PredictionStatsOut,
@@ -866,7 +933,7 @@ def create_app(
                 status=status,
                 code_module=code_module,
                 code_presentation=code_presentation,
-                threshold=RISK_ALERT_THRESHOLD,
+                threshold=None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1057,7 +1124,7 @@ def create_app(
                     content=content,
                     citations=citations,
                     status="awaiting_review",
-                    created_by=None,
+                    created_by=current_user.get().user_id if current_user.get() else None,
                 )
             )
 
@@ -1141,12 +1208,12 @@ def create_app(
 
         # TODO(M6 auth): replace the system principal with the authenticated
         # advisor; audit_logs.user_id is NOT NULL so an actor is required.
-        user_id = user_repo.get_or_create_system_user()
+        user_id = actor_id(user_repo)
         content = dict(row.content or {})
         content.update(updates)
         edited_at = datetime.now(timezone.utc).isoformat()
         content["edited_at"] = edited_at
-        content["edited_by"] = SQLUserRepository.SYSTEM_EMAIL
+        content["edited_by"] = current_user.get().email if current_user.get() else SQLUserRepository.SYSTEM_EMAIL
         history = content.get("source_history")
         history = (
             [item for item in history if isinstance(item, str)]
@@ -1190,9 +1257,7 @@ def create_app(
         if row is None:
             raise HTTPException(status_code=404, detail="brief_not_found")
 
-        # TODO(M6 auth): replace the system principal with the authenticated
-        # advisor; decisions.user_id is NOT NULL so an actor is required.
-        user_id = user_repo.get_or_create_system_user()
+        user_id = actor_id(user_repo)
         action = "accept" if body.decision == "accepted" else "reject"
         decision = decision_repo.save(
             DecisionRecord(
@@ -1200,7 +1265,7 @@ def create_app(
                 brief_id=brief_id,
                 user_id=user_id,
                 action=action,
-                feedback=None,
+                feedback=body.feedback.strip() if body.feedback else None,
             )
         )
         brief_repo.set_status(brief_id, "accepted" if action == "accept" else "rejected")
@@ -1217,6 +1282,7 @@ def create_app(
             brief_id=brief_id,
             decision=body.decision,
             decided_at=decided_at.isoformat(),
+            feedback=decision.feedback,
         )
 
     # --- Interactive Advisor Chatbot Endpoints (/briefs/chat/...) ---------------
@@ -1265,7 +1331,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="prediction_not_found")
 
         context = _build_chat_context_for(prediction)
-        user_id = user_repo.get_or_create_system_user()
+        user_id = actor_id(user_repo)
         session_title = body.title or f"Tư vấn SV {body.student_key} ({body.code_module}-{body.code_presentation})"
         session_record = ChatSessionRecord(
             session_id=None,
@@ -1314,6 +1380,7 @@ def create_app(
         session = chat_repo.get_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="chat_session_not_found")
+        require_session_access(session)
         prediction = pred_repo.get(
             session.code_module, session.code_presentation, session.student_key
         )
@@ -1335,6 +1402,7 @@ def create_app(
         session = chat_repo.get_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="chat_session_not_found")
+        require_session_access(session)
         messages = chat_repo.list_messages(session_id, limit=limit, offset=offset)
         return [_to_chat_message_out(m) for m in messages]
 
@@ -1348,15 +1416,12 @@ def create_app(
         session_id: int,
         body: ChatMessageSendRequest,
     ) -> ChatMessageOut:
-        logger.info(
-            "[API CHAT] POST /briefs/chat/sessions/%s/messages: advisor_msg=%r",
-            session_id,
-            body.content[:80],
-        )
+        logger.info("[API CHAT] session=%s message_length=%s", session_id, len(body.content))
         chat_repo, pred_repo, _, _, audit_repo, llm_repo = _chat_repositories()
         session = chat_repo.get_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="chat_session_not_found")
+        require_session_access(session)
         if session.status != "active":
             raise HTTPException(
                 status_code=400,
@@ -1384,7 +1449,7 @@ def create_app(
         )
 
         # 2. Retrieve conversation history
-        history = chat_repo.list_messages(session_id, limit=20)
+        history = chat_repo.recent_messages(session_id, limit=2 * settings.chat_history_window_pairs + 1)
 
         # 3. Call chat service for assistant reply
         reply_content, cited_evidence, tokens_used, model_name = chat_service.reply(
@@ -1392,6 +1457,7 @@ def create_app(
             user_message=body.content,
             history=history,
             context=context,
+            on_call=llm_repo.save,
         )
 
         # 4. Store the assistant's response
@@ -1415,6 +1481,7 @@ def create_app(
                 payload={
                     "advisor_msg_length": len(body.content),
                     "reply_length": len(reply_content),
+                    "provenance": chat_provenance(),
                     "model": model_name,
                     "tokens_used": tokens_used,
                 },
@@ -1434,10 +1501,11 @@ def create_app(
         body: ChatFinalizeBriefRequest | None = None,
     ) -> BriefOut:
         logger.info("[API CHAT] POST /briefs/chat/sessions/%s/finalize-brief", session_id)
-        chat_repo, pred_repo, brief_repo, user_repo, audit_repo, _ = _chat_repositories()
+        chat_repo, pred_repo, brief_repo, user_repo, audit_repo, llm_repo = _chat_repositories()
         session = chat_repo.get_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="chat_session_not_found")
+        require_session_access(session)
         if session.status != "active":
             raise HTTPException(
                 status_code=400,
@@ -1451,27 +1519,30 @@ def create_app(
             raise HTTPException(status_code=404, detail="prediction_not_found")
 
         context = _build_chat_context_for(prediction)
-        history = chat_repo.list_messages(session_id, limit=50)
+        history = chat_repo.recent_messages(session_id, limit=50)
+        synthesis_calls = []
 
         # Synthesize into an AdvisorBriefDraft
         draft = chat_service.finalize_to_brief(
             session_id=session_id,
             history=history,
             context=context,
+            on_call=synthesis_calls.append,
         )
 
         if body and body.advisor_notes:
             draft.limitations.append(f"Ghi chú cố vấn: {body.advisor_notes}")
 
-        user_id = user_repo.get_or_create_system_user()
+        user_id = actor_id(user_repo)
 
         # Build mock result for _brief_content
         from types import SimpleNamespace
         generation_result = SimpleNamespace(
-            status="generated",
+            status=draft.generation_status,
             draft=draft,
-            model_name="advisor_chat_synthesizer",
-            latency_ms=0,
+            model_name=synthesis_calls[-1].model if synthesis_calls else 'advisor_chat_synthesizer',
+            provenance=chat_provenance(),
+            latency_ms=synthesis_calls[-1].latency_ms if synthesis_calls else None,
             error_reason=None,
         )
 
@@ -1504,6 +1575,10 @@ def create_app(
                     created_by=user_id,
                 )
             )
+
+        for call in synthesis_calls:
+            call.brief_id = saved_brief.brief_id
+            llm_repo.save(call)
 
         # Update chat session status to finalized and link brief_id
         chat_repo.update_session(
@@ -1578,7 +1653,7 @@ def _audit_event(
 ) -> AuditLogRecord:
     return AuditLogRecord(
         log_id=None,
-        user_id=user_id,  # TODO(M6 auth): fill from the authenticated principal
+        user_id=user_id if user_id is not None else (current_user.get().user_id if current_user.get() else None),
         action=action,
         entity=entity,
         entity_id=entity_id,
@@ -1606,6 +1681,7 @@ def _brief_content(result: Any) -> dict[str, Any]:
         "model_name": result.model_name,
         "latency_ms": result.latency_ms,
         "error_reason": result.error_reason,
+        "provenance": getattr(result, "provenance", None),
         # Fresh LLM content replaces any previous advisor edit: the new
         # version has not been edited yet and starts with a clean history.
         "edited_at": None,
@@ -1629,7 +1705,7 @@ def _cited_evidence(result: Any) -> list[dict[str, Any]]:
             friendly_name = sem.get("ten", evidence.feature_name)
             evidence_out.append(
                 {
-                    "feature_name": friendly_name,
+                    "feature_name": evidence.feature_name,
                     "display_name": friendly_name,
                     "raw_feature_name": evidence.feature_name,
                     "observed_value": evidence.observed_value,
@@ -1709,6 +1785,7 @@ def _to_brief_out(record: BriefRecord) -> BriefOut:
         student_key=record.student_key,
         version=record.version,
         status=str(content.get("generation_status") or STATUS_UNAVAILABLE),
+        review_status=record.status,
         summary=str(content.get("summary") or ""),
         reasons=reasons,
         support_suggestions=[
