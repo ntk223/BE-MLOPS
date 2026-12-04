@@ -1,6 +1,6 @@
 # Chạy và kiểm chứng hệ thống sau cải thiện
 
-Auth bật mặc định. `/health` và `/auth/login` là public; các API nghiệp vụ cần Bearer token. Advisor được xem prediction, review brief và sử dụng phiên chat của mình; admin được thêm quyền đọc audit/chạy evaluation và truy cập các phiên chat. Predictions và briefs là hàng đợi review chung của cố vấn, không phải tài nguyên cá nhân. `AUTH_ENABLED=false` chỉ dùng cho offline demo/test ở môi trường tin cậy.
+Auth bật mặc định. `/health` và `/auth/login` là public; các API nghiệp vụ cần Bearer token. Advisor được xem prediction, review brief và sử dụng phiên chat của mình; admin được thêm quyền đọc audit/chạy evaluation và truy cập các phiên chat. Predictions và briefs là hàng đợi review chung của cố vấn, không phải tài nguyên cá nhân. `AUTH_REQUIRED=false` chỉ dùng ở development/test với DEV_USER_ID/EMAIL/ROLE hợp lệ; production từ chối cấu hình này. Docs public chỉ khi DOCS_ENABLED=true.
 
 ## Khởi tạo
 
@@ -8,16 +8,16 @@ Auth bật mặc định. `/health` và `/auth/login` là public; các API nghi�
 pip install -e '.[dev]'
 # Đặt DATABASE_URL dùng dialect postgresql+psycopg và JWT_SECRET ngẫu nhiên >=32 ký tự trong .env.
 alembic upgrade head
-python -m learnguard_backend.api.auth --email advisor@example.edu --name 'Advisor' --role advisor
-python -m learnguard_backend.api.auth --email admin@example.edu --name 'Admin' --role admin
+# Đặt SEED_ADVISOR_EMAIL/PASSWORD và SEED_ADMIN_EMAIL/PASSWORD trong environment riêng.
+python -m learnguard_backend.seed_users
 uvicorn learnguard_backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-CLI hỏi mật khẩu bằng getpass (ít nhất 12 ký tự), không đưa mật khẩu vào command line. Tài khoản system của seed không đăng nhập được. Không có endpoint đăng ký công khai. Nếu chưa có JWT_SECRET hợp lệ hoặc database, login trả 503; hệ thống không mở quyền truy cập để chữa lỗi cấu hình. Token hết hạn sau JWT_TTL_MINUTES; mỗi request kiểm tra lại user active/role trong DB. Thay đổi role hoặc vô hiệu user có hiệu lực ở request tiếp theo. Logout frontend xóa session; token đã cấp còn hiệu lực đến expiry trừ khi user bị vô hiệu hoặc secret thay đổi.
+CLI seed đọc mật khẩu từ environment (ít nhất 12 ký tự, tối đa 72 byte UTF-8); không đưa secret vào git hoặc command line. Seed idempotent, chỉ ghi đè khi SEED_FORCE=true. Tài khoản system của seed không đăng nhập được. Không có endpoint đăng ký công khai. Khi AUTH_REQUIRED=true và JWT_SECRET không hợp lệ, startup fail; thiếu database, login trả 503; hệ thống không mở quyền truy cập để chữa lỗi cấu hình. Token hết hạn sau JWT_EXPIRE_MINUTES; mỗi request kiểm tra lại user active/role trong DB. Thay đổi role hoặc vô hiệu user có hiệu lực ở request tiếp theo. Logout frontend xóa session; token đã cấp còn hiệu lực đến expiry trừ khi user bị vô hiệu hoặc secret thay đổi.
 
-Mật khẩu dùng PBKDF2-SHA256 với salt riêng và 600.000 vòng. Cần bảo vệ endpoint bằng HTTPS và giới hạn login tại reverse proxy trước khi mở ra Internet. Cài đặt này dành cho prototype, chưa có SSO hay refresh token.
+Mật khẩu dùng bcrypt với salt riêng. Có giới hạn login theo IP/email; cần HTTPS và kiểm soát tại reverse proxy trước khi mở ra Internet. Cài đặt này dành cho prototype, chưa có SSO hay refresh token.
 
-Frontend: đặt `VITE_USE_MOCK=false`, `VITE_BACKEND_API_URL=http://127.0.0.1:8000`, chạy `npm ci` và `npm run dev`. Để demo mock phải đặt rõ `VITE_USE_MOCK=true`. Real mode không tự chuyển mock khi backend lỗi. HTTP 401 xóa session và đưa người dùng về login; request sinh brief/chat có timeout dài hơn request đọc dữ liệu. Không tự retry thao tác sinh nội dung để tránh tạo trùng hoặc tính phí trùng.
+Frontend: đặt `VITE_USE_MOCK=false`, `VITE_BACKEND_API_URL=http://127.0.0.1:8000`, chạy `npm ci` và `npm run dev`. Để demo mock data đặt rõ `VITE_USE_MOCK=true`; mock auth cần riêng `VITE_USE_MOCK_AUTH=true`. Real mode không tự chuyển mock khi backend lỗi. HTTP 401 xóa session và đưa người dùng về login; request sinh brief/chat có timeout dài hơn request đọc dữ liệu. Không tự retry thao tác sinh nội dung để tránh tạo trùng hoặc tính phí trùng.
 
 ## Thay đổi contract
 
@@ -33,6 +33,6 @@ Chat ghi call telemetry cho reply và finalize; finalize lỗi có trạng thái
 
 ## Kiểm tra
 
-Unit/regression: `python -m unittest discover -s tests -v`. Test auth kiểm tra token hết hạn, audience, user inactive, RBAC và quyền phiên chat. Integration cần PostgreSQL test riêng tại localhost:5432 với user/database learnguard; nạp db_seed_full.sql và chạy migration. Test seed kỳ vọng 15.724 predictions như file SQL hiện có. Test raw activity được bỏ qua khi không có OULAD local. Tuyệt đối không nạp SQL seed vào database đang vận hành vì file seed có DROP TABLE.
+Unit/regression: `python -m unittest discover -s tests -v`. Test auth kiểm tra token hết hạn/sai claims, user inactive, RBAC và quyền phiên chat. Integration cần PostgreSQL test riêng tại localhost:5432 với user/database learnguard; nạp db_seed_full.sql và chạy migration. Test seed kỳ vọng 15.724 predictions như file SQL hiện có. Test raw activity được bỏ qua khi không có OULAD local. Tuyệt đối không nạp SQL seed vào database đang vận hành vì file seed có DROP TABLE.
 
 CI dựng PostgreSQL riêng và chạy test với provider giả. CI chưa được chạy trên GitHub cho tới khi thay đổi được push. Không coi test fake-provider là bằng chứng về chất lượng câu trả lời của provider thật.

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from learnguard_backend.api.app import create_app
-from learnguard_backend.api.auth import hash_password
+from passlib.hash import bcrypt
 from learnguard_backend.db.models import UserRecord, ChatMessageRecord
 from learnguard_backend.db.repository import SQLUserRepository, SQLMLPredictionRepository, SQLChatRepository
 from learnguard_backend.db.session import create_session_factory
@@ -22,7 +22,8 @@ class AuthenticatedWorkflowTests(unittest.TestCase):
         except Exception: self.skipTest('test PostgreSQL unavailable')
         users = SQLUserRepository(factory)
         email = f'test-{uuid.uuid4().hex}@example.test'
-        user = users.create(UserRecord(None, email, 'Test advisor', 'advisor', hash_password('test-workflow-password')))
+        users.seed([UserRecord(None, email, 'Test advisor', 'advisor', bcrypt.using(rounds=4).hash('test-workflow-password'))], force=False)
+        user = users.find_by_email(email)
         record = SQLMLPredictionRepository(factory).list(status='scored', limit=1, offset=10).items[0]
         ref = {k: getattr(record, k) for k in ('code_module', 'code_presentation', 'student_key')}
         feature = json.loads(record.top_signals_json)[0]['feature_name']

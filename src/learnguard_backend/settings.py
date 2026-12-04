@@ -15,8 +15,16 @@ ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 class BackendSettings:
     database_url: str = ""
     jwt_secret: str = ""
-    auth_enabled: bool = True
-    jwt_ttl_minutes: int = 60
+    auth_required: bool = True
+    jwt_expire_minutes: int = 480
+    login_max_attempts: int = 5
+    login_window_seconds: int = 900
+    login_max_failures_per_email: int = 20
+    app_env: str = "development"
+    docs_enabled: bool = True
+    dev_user_id: int = 0
+    dev_user_email: str = ""
+    dev_user_role: str = ""
     llm_api_key: str | None = None
     llm_model: str = "gemini-3.8-flash"
     llm_api_base: str | None = None
@@ -104,8 +112,18 @@ class BackendSettings:
                 os.getenv("DATABASE_URL") or os.getenv("LEARNGUARD_PG_DSN", "")
             ),
             jwt_secret=os.getenv("JWT_SECRET", ""),
-            auth_enabled=os.getenv("AUTH_ENABLED", "true").lower() != "false",
-            jwt_ttl_minutes=int(os.getenv("JWT_TTL_MINUTES", "60")),
+            auth_required=_read_bool("AUTH_REQUIRED", default=True),
+            jwt_expire_minutes=int(os.getenv("JWT_EXPIRE_MINUTES", "480")),
+            login_max_attempts=int(os.getenv("LOGIN_MAX_ATTEMPTS", "5")),
+            login_window_seconds=int(os.getenv("LOGIN_WINDOW_SECONDS", "900")),
+            login_max_failures_per_email=int(
+                os.getenv("LOGIN_MAX_FAILURES_PER_EMAIL", "20")
+            ),
+            app_env=os.getenv("APP_ENV", "") or "development",
+            docs_enabled=_read_bool("DOCS_ENABLED", default=True),
+            dev_user_id=int(os.getenv("DEV_USER_ID", "") or "0"),
+            dev_user_email=os.getenv("DEV_USER_EMAIL", ""),
+            dev_user_role=os.getenv("DEV_USER_ROLE", ""),
             llm_api_key=os.getenv("LLM_API_KEY") or None,
             llm_model=os.getenv("LLM_MODEL", ""),
             llm_api_base=os.getenv("LLM_API_BASE") or None,
@@ -135,3 +153,13 @@ class BackendSettings:
             eval_judge_sample=judge_sample,
             oulad_data_dir=os.getenv("OULAD_DATA_DIR", ""),
         )
+
+
+def _read_bool(name: str, *, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized not in {"true", "false"}:
+        raise ValueError(f"{name} must be true or false.")
+    return normalized == "true"

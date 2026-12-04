@@ -5,13 +5,14 @@ import unittest
 from fastapi.testclient import TestClient
 
 from learnguard_backend.api.app import API_TITLE, create_app
-from learnguard_backend.settings import BackendSettings
+
+from dev_settings import dev_settings
 
 
 class HealthEndpointTests(unittest.TestCase):
     def setUp(self) -> None:
         # Defaults: no DATABASE_URL / JWT_SECRET / LLM_API_KEY configured.
-        self.client = TestClient(create_app(BackendSettings(auth_enabled=False)))
+        self.client = TestClient(create_app(dev_settings()))
 
     def test_health_returns_ok(self) -> None:
         response = self.client.get("/health")
@@ -30,8 +31,7 @@ class HealthEndpointTests(unittest.TestCase):
         self.assertEqual(body["dependencies"]["llm"], "not_configured")
 
     def test_health_reports_configured_dependencies(self) -> None:
-        settings = BackendSettings(
-            auth_enabled=False,
+        settings = dev_settings(
             database_url="postgresql://localhost/learnguard",
             llm_api_key="test-key",
         )
@@ -47,7 +47,7 @@ class HealthEndpointTests(unittest.TestCase):
 
 class ErrorContractTests(unittest.TestCase):
     def test_unknown_route_returns_json_detail(self) -> None:
-        client = TestClient(create_app(BackendSettings(auth_enabled=False)))
+        client = TestClient(create_app(dev_settings()))
 
         response = client.get("/does-not-exist")
 

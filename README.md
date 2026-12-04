@@ -43,6 +43,57 @@ Health check tại `http://127.0.0.1:8000/health`, tài liệu OpenAPI tự sinh
 python -m unittest discover -s tests -v
 ```
 
+## Authentication
+
+Set `DATABASE_URL` and a randomly generated `JWT_SECRET` of at least 32
+characters before starting the API. `JWT_EXPIRE_MINUTES` defaults to 480.
+
+- `POST /auth/login` takes `{"email": "...", "password": "..."}` and returns
+  `access_token`, `token_type` (`bearer`), `expires_in` (seconds), `role`, and
+  `display_name`. Invalid credentials return 401 with `INVALID_CREDENTIALS`.
+  The next attempt after `LOGIN_MAX_ATTEMPTS` failures (default 5) for the
+  same email and IP within `LOGIN_WINDOW_SECONDS` (default 900) returns 429
+  with `TOO_MANY_ATTEMPTS` and a `Retry-After` header. Independently, after
+  `LOGIN_MAX_FAILURES_PER_EMAIL` failures (default 20) for one email from any
+  IP within the window, that email is locked for one window; each further
+  lockout doubles the duration (capped at 24 hours). Rate-limited requests
+  skip password verification and write at most one `login_failed` audit row
+  with reason `TOO_MANY_ATTEMPTS` per email per window.
+  Attempt counters live in process memory: they reset on restart and are
+  not shared between processes, so run a single uvicorn worker (the assumed
+  deployment) or the effective limits multiply by the worker count.
+- `GET /auth/me` returns `user_id`, `email`, `role`, and `display_name`.
+  Send `Authorization: Bearer <access_token>` on protected routes. A 401
+  has code `AUTH_REQUIRED`, `TOKEN_EXPIRED`, or `TOKEN_INVALID`.
+- Advisors may use only `/auth*`, `/predictions*`, and `/briefs*` (including
+  chat); every other route group, including `/evaluations*` (run and status
+  too), `/audit-logs`, and any group added later, requires `admin` and
+  returns 403 with `FORBIDDEN` for an advisor. Error bodies use
+  `{"detail": {"code": "...", "message": "..."}}`.
+- Public endpoints are `GET /health`, `GET /docs`, `GET /redoc`,
+  `GET /openapi.json`, and `POST /auth/login`. `DOCS_ENABLED` (default
+  `true` for development) controls the three documentation routes; set
+  `DOCS_ENABLED=false` in production so they return 404.
+- `APP_ENV` defaults to `development`. With `APP_ENV=production` the API
+  refuses to start when `AUTH_REQUIRED=false`.
+
+### Seed test accounts
+
+With the database schema applied and `DATABASE_URL` set, provide
+`SEED_ADVISOR_EMAIL`, `SEED_ADVISOR_PASSWORD`, `SEED_ADMIN_EMAIL`, and
+`SEED_ADMIN_PASSWORD` through the environment. Passwords must contain at
+least 12 characters and fit within bcrypt's 72-byte limit. Set
+`SEED_ADVISOR_NAME` and `SEED_ADMIN_NAME` to customize the display names.
+
+```bash
+python -m learnguard_backend.seed_users
+```
+
+The command reports `created <email>` or `exists <email>`. Set
+`SEED_FORCE=true` to reset an existing account's password, role, display
+name, and active flag (reactivating it) and report `updated <email>`.
+Without `SEED_FORCE`, existing accounts are left untouched.
+
 ## LLM configuration
 
 Tạo file cấu hình một lần bằng PowerShell:

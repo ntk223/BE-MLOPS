@@ -1,20 +1,32 @@
-"""M6 request/response DTO contracts; TODO: add validation schemas."""
+"""Request and response contracts for authentication and advisor workflows."""
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, SecretStr
 
 
-@dataclass
-class LoginRequest:
+Role = Literal["advisor", "admin"]
+
+
+class LoginRequest(BaseModel):
     email: str
-    password: str
+    password: SecretStr
 
 
-@dataclass
-class TokenResponse:
+class TokenResponse(BaseModel):
     access_token: str
-    token_type: str
-    role: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int
+    role: Role
+    display_name: str
+
+
+class CurrentUserResponse(BaseModel):
+    user_id: int
+    email: str
+    role: Role
+    display_name: str
 
 
 @dataclass

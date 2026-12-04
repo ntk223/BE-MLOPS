@@ -13,7 +13,8 @@ from sqlalchemy import text
 from learnguard_backend.api.app import create_app
 from learnguard_backend.db.session import create_session_factory
 from learnguard_backend.services.student_keys import pseudonymous_key
-from learnguard_backend.settings import BackendSettings
+
+from dev_settings import demo_settings, dev_settings
 
 TEST_DATABASE_URL = "postgresql://learnguard:learnguard@localhost:5432/learnguard"
 
@@ -34,14 +35,11 @@ def _database_available() -> bool:
 
 DB_AVAILABLE = _database_available()
 
-SETTINGS = BackendSettings(auth_enabled=False, database_url=TEST_DATABASE_URL)
-
-
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")
 class PredictionEndpointTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.client = TestClient(create_app(SETTINGS))
+        cls.client = TestClient(create_app(demo_settings(cls, TEST_DATABASE_URL)))
 
     def test_list_top50_scored_desc(self) -> None:
         """AC3: 50 rows, risk_score strictly non-increasing."""
@@ -116,7 +114,7 @@ class PredictionStatsEndpointTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.client = TestClient(create_app(SETTINGS))
+        cls.client = TestClient(create_app(demo_settings(cls, TEST_DATABASE_URL)))
 
     def test_stats_shape_and_demo_numbers(self) -> None:
         """Contract shape + the checked-in SQL seed distribution."""
@@ -190,7 +188,7 @@ class PredictionStatsEndpointTests(unittest.TestCase):
 
 class PredictionEndpointNoDbTests(unittest.TestCase):
     def test_503_without_database_url(self) -> None:
-        client = TestClient(create_app(BackendSettings(auth_enabled=False)))
+        client = TestClient(create_app(dev_settings()))
         response = client.get("/predictions")
         self.assertEqual(response.status_code, 503)
 
@@ -199,14 +197,14 @@ class PredictionActivityNoDataTests(unittest.TestCase):
     """GET /predictions/.../activity: 503 oulad_data_not_configured."""
 
     def test_503_without_oulad_data_dir(self) -> None:
-        client = TestClient(create_app(BackendSettings(auth_enabled=False)))
+        client = TestClient(create_app(dev_settings()))
         response = client.get("/predictions/AAA/2013J/abcdef0123456789/activity")
         self.assertEqual(response.status_code, 503)
         self.assertIn("oulad_data_not_configured", response.json()["detail"])
 
     def test_503_when_oulad_data_dir_missing(self) -> None:
         client = TestClient(
-            create_app(BackendSettings(auth_enabled=False, oulad_data_dir="/nonexistent/oulad"))
+            create_app(dev_settings(oulad_data_dir="/nonexistent/oulad"))
         )
         response = client.get("/predictions/AAA/2013J/abcdef0123456789/activity")
         self.assertEqual(response.status_code, 503)
@@ -314,9 +312,8 @@ class PredictionActivityEndpointTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.client = TestClient(
             create_app(
-                BackendSettings(
-            auth_enabled=False,
-                    database_url=TEST_DATABASE_URL,
+                demo_settings(
+                    cls, TEST_DATABASE_URL,
                     oulad_data_dir=OULAD_TEST_DATA_DIR,
                 )
             )
@@ -456,7 +453,7 @@ class RiskScoreTieredRankingTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.client = TestClient(create_app(SETTINGS))
+        cls.client = TestClient(create_app(demo_settings(cls, TEST_DATABASE_URL)))
 
     def test_first_page_excludes_insufficient_data(self) -> None:
         response = self.client.get(

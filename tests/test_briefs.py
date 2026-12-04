@@ -25,7 +25,8 @@ from learnguard_backend.services.briefs import (
     build_context,
 )
 from learnguard_backend.services.llm import LLMResponse, LLMUsage
-from learnguard_backend.settings import BackendSettings
+
+from dev_settings import demo_settings
 
 TEST_DATABASE_URL = "postgresql://learnguard:learnguard@localhost:5432/learnguard"
 
@@ -288,15 +289,13 @@ def _database_available() -> bool:
 
 DB_AVAILABLE = _database_available()
 
-SETTINGS = BackendSettings(auth_enabled=False, database_url=TEST_DATABASE_URL)
-
-
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")
 class BriefEndpointTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.fake = FakeLLM(VALID_CONTENT)
-        cls.client = TestClient(create_app(SETTINGS, llm_service=cls.fake))
+        cls.settings = demo_settings(cls, TEST_DATABASE_URL)
+        cls.client = TestClient(create_app(cls.settings, llm_service=cls.fake))
         cls.factory = create_session_factory(TEST_DATABASE_URL)
         page = cls.client.get(
             "/predictions", params={"status": "scored", "limit": 1}
@@ -405,7 +404,7 @@ class BriefEndpointTests(unittest.TestCase):
                 {"e": str(body["brief_id"])},
             ).one()
         self.assertEqual(log.action, "brief_generate")
-        self.assertIsNone(log.user_id)
+        self.assertEqual(log.user_id, self.settings.dev_user_id)
 
     def test_generate_404_for_unknown_prediction(self) -> None:
         response = self._generate(
@@ -569,16 +568,16 @@ class BriefEndpointTests(unittest.TestCase):
             ).one()
         self.assertEqual(row.content["summary"], "Đã chỉnh bởi advisor.")
         self.assertTrue(row.content["edited_at"])
-        self.assertEqual(row.content["edited_by"], "system@learnguard.local")
+        self.assertEqual(row.content["edited_by"], self.settings.dev_user_email)
         self.assertIn("advisor_edit", row.content["source_history"])
         self.assertEqual(row.version, created["version"])
         self.assertEqual(row.status, "awaiting_review")  # DB status kept
         self.assertEqual(body["status"], created["status"])
         self.assertEqual(len(row.citations), 2)  # evidence column untouched
 
-        # Audit log with the system principal (M6 auth placeholder).
+        # Audit log with the configured fixture account.
         self.assertEqual(log.action, "brief_edit")
-        self.assertIsNotNone(log.user_id)
+        self.assertEqual(log.user_id, self.settings.dev_user_id)
 
     def test_edit_empty_body_400(self) -> None:
         brief = self._generate().json()

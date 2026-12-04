@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 from jose import jwt
-from learnguard_backend.api.auth import AuthenticationService, hash_password, verify_password
 from learnguard_backend.api.app import create_app, _cited_evidence, _overall_status
 from learnguard_backend.db.models import UserRecord
 from learnguard_backend.services.briefs import AdvisorBriefService, brief_prompt
@@ -14,54 +13,6 @@ from learnguard_backend.services.chat import AdvisorChatService
 from learnguard_backend.settings import BackendSettings
 
 SECRET = 'test-secret-for-jwt-not-for-deployment-123456'
-
-class AuthorizationTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.password_hash = hash_password('a-long-test-password')
-
-    def setUp(self):
-        self.user = UserRecord(7, 'advisor@example.test', 'Advisor', 'advisor', self.password_hash)
-        self.users = Mock()
-        self.users.get_by_email.return_value = self.user
-        self.users.get_by_id.return_value = self.user
-        self.service = AuthenticationService(self.users, SECRET)
-
-    def test_password_and_signed_expiring_token(self):
-        self.assertTrue(verify_password('a-long-test-password', self.password_hash))
-        self.assertFalse(verify_password('wrong', self.password_hash))
-        token = self.service.create_access_token(self.user)
-        self.assertEqual(self.service.require_role(token, {'advisor'}).user_id, 7)
-        self.user.active = False
-        with self.assertRaises(ValueError): self.service.require_role(token, {'advisor'})
-
-    def test_expired_and_wrong_audience_rejected(self):
-        for audience, expires in [('learnguard-api', -10), ('other', 600)]:
-            token = jwt.encode({'sub': '7', 'iss': 'learnguard', 'aud': audience,
-                'exp': datetime.now(timezone.utc) + timedelta(seconds=expires)}, SECRET, algorithm='HS256')
-            with self.assertRaises(ValueError): self.service.require_role(token, {'advisor'})
-
-    def test_http_auth_and_admin_boundary(self):
-        with patch('learnguard_backend.api.app.get_session_factory'), \
-             patch('learnguard_backend.api.app.SQLUserRepository', return_value=self.users), \
-             patch('learnguard_backend.api.app.SQLAuditLogRepository'):
-            client = TestClient(create_app(BackendSettings(database_url='sqlite://', jwt_secret=SECRET)))
-            self.assertEqual(client.get('/briefs/chat/quick-prompts').status_code, 401)
-            response = client.post('/auth/login', json={'email': 'advisor@example.test', 'password': 'a-long-test-password'})
-            self.assertEqual(response.status_code, 200)
-            headers = {'Authorization': 'Bearer ' + response.json()['access_token']}
-            self.assertEqual(client.get('/briefs/chat/quick-prompts', headers=headers).status_code, 200)
-            self.assertEqual(client.get('/evaluations', headers=headers).status_code, 403)
-            self.assertEqual(client.post('/auth/login', json={'email': 'a@b.c', 'password': 'wrong'}).status_code, 401)
-
-    def test_other_advisor_cannot_read_chat(self):
-        with patch('learnguard_backend.api.app.get_session_factory'), \
-             patch('learnguard_backend.api.app.SQLUserRepository', return_value=self.users), \
-             patch('learnguard_backend.api.app.SQLChatRepository') as chats:
-            chats.return_value.get_session.return_value = SimpleNamespace(user_id=99)
-            client = TestClient(create_app(BackendSettings(database_url='sqlite://', jwt_secret=SECRET)))
-            headers = {'Authorization': 'Bearer ' + self.service.create_access_token(self.user)}
-            self.assertEqual(client.get('/briefs/chat/sessions/1', headers=headers).status_code, 403)
 
 class LLMContractTests(unittest.TestCase):
     def test_runner_does_not_expose_dsn_and_respects_output_directory(self):

@@ -2,7 +2,7 @@
 
 Reads the pipeline-owned ``ml_predictions`` table (read-only —
 DB_CONTRACT.md v1.0 rev2). Every prediction access is written to
-``audit_logs`` (no PII, no secrets).
+ ``audit_logs`` with the authenticated actor.
 """
 
 import json
@@ -13,8 +13,6 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from learnguard_backend.api.auth import AuthenticationService, current_user
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -24,7 +22,20 @@ from learnguard_backend import __version__
 
 logger = logging.getLogger("learnguard_backend.api")
 from learnguard_backend.api import eval_runner
-from learnguard_backend.api.schemas import DecisionRequest, StudentListFilters
+from learnguard_backend.api.auth import (
+    AuthenticationMiddleware,
+    AuthenticationService,
+    Principal,
+    request_principal,
+    validate_auth_settings,
+)
+from learnguard_backend.api.schemas import (
+    CurrentUserResponse,
+    DecisionRequest,
+    LoginRequest,
+    StudentListFilters,
+    TokenResponse,
+)
 from learnguard_backend.db.models import (
     AuditLogEntry,
     AuditLogRecord,
@@ -45,7 +56,6 @@ from learnguard_backend.db.repository import (
     SQLDecisionRepository,
     SQLLLMCallRepository,
     SQLMLPredictionRepository,
-    SQLUserRepository,
 )
 from learnguard_backend.db.session import get_session_factory
 from learnguard_backend.db.entities import PREDICTION_STATUSES
@@ -65,6 +75,8 @@ from learnguard_backend.services.student_activity import (
     resolve_student_id,
 )
 from learnguard_backend.settings import BackendSettings
+
+Actor = Annotated[Principal, Depends(request_principal)]
 
 API_TITLE = "LearnGuard Backend"
 API_DESCRIPTION = (
@@ -216,11 +228,6 @@ class BriefDecisionOut(BaseModel):
     decision: str
     decided_at: str
     feedback: str | None = None
-
-
-class LoginBody(BaseModel):
-    email: str = Field(min_length=3, max_length=255)
-    password: str = Field(min_length=1, max_length=1024)
 
 
 class ChatSessionCreateRequest(BaseModel):
@@ -520,45 +527,29 @@ def create_app(
     """
     if settings is None:
         settings = BackendSettings.from_environment()
+    validate_auth_settings(settings)
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
-    bearer = HTTPBearer(auto_error=False)
-    auth_service = None
-
-    def get_auth():
-        nonlocal auth_service
-        if not settings.database_url or len(settings.jwt_secret) < 32 or settings.jwt_ttl_minutes <= 0:
-            raise HTTPException(503, 'authentication_not_configured')
-        if auth_service is None:
-            auth_service = AuthenticationService(SQLUserRepository(_session_factory), settings.jwt_secret, settings.jwt_ttl_minutes)
-        return auth_service
-
-    async def require_advisor(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
-        current_user.set(None)
-        if request.url.path in {'/health', '/auth/login'} or not settings.auth_enabled:
-            return
-        if credentials is None:
-            raise HTTPException(401, 'authentication_required', headers={'WWW-Authenticate': 'Bearer'})
-        roles = {'admin'} if request.url.path.startswith(('/evaluations', '/audit-logs')) else {'advisor', 'admin'}
-        try:
-            user = get_auth().require_role(credentials.credentials, roles)
-        except PermissionError as exc:
-            raise HTTPException(403, 'role_not_allowed') from exc
-        except ValueError as exc:
-            raise HTTPException(401, 'invalid_or_expired_token', headers={'WWW-Authenticate': 'Bearer'}) from exc
-        current_user.set(user)
-
     app = FastAPI(
         title=API_TITLE,
         description=API_DESCRIPTION,
         version=__version__,
-        dependencies=[Depends(require_advisor)],
+        docs_url="/docs" if settings.docs_enabled else None,
+        redoc_url="/redoc" if settings.docs_enabled else None,
+        openapi_url="/openapi.json" if settings.docs_enabled else None,
     )
     app.state.settings = settings
+
+    _session_factory: sessionmaker[Session] | None = None
+    if settings.database_url:
+        _session_factory = get_session_factory(settings)
+
+    auth = AuthenticationService(settings, _session_factory)
+    app.add_middleware(AuthenticationMiddleware, auth=auth)
 
     # The advisor SPA (frontend repo, default Vite origin) calls this API
     # cross-origin. Origins are configurable; "*" is deliberately not used.
@@ -575,29 +566,21 @@ def create_app(
         max_age=600,
     )
 
-    _session_factory: sessionmaker[Session] | None = None
-    if settings.database_url:
-        _session_factory = get_session_factory(settings)
+    @app.post("/auth/login", response_model=TokenResponse, tags=["auth"])
+    def login(body: LoginRequest, request: Request) -> TokenResponse:
+        return auth.login(
+            body.email, body.password.get_secret_value(),
+            request.client.host if request.client else "",
+        )
 
-    @app.post('/auth/login', tags=['auth'])
-    def login(body: LoginBody):
-        try:
-            user = get_auth().authenticate(body.email, body.password)
-        except ValueError as exc:
-            SQLAuditLogRepository(_session_factory).append(_audit_event('login_failed', None, {'reason': 'invalid_credentials'}, entity='user'))
-            raise HTTPException(401, 'invalid_credentials') from exc
-        SQLAuditLogRepository(_session_factory).append(_audit_event('login', str(user.user_id), {}, entity='user', user_id=user.user_id))
-        return {'access_token': get_auth().create_access_token(user), 'token_type': 'bearer',
-                'expires_in': settings.jwt_ttl_minutes * 60, 'role': user.role, 'display_name': user.full_name}
-
-    def actor_id(user_repo):
-        user = current_user.get()
-        return user.user_id if user is not None else user_repo.get_or_create_system_user()
-
-    def require_session_access(session):
-        user = current_user.get()
-        if user is not None and user.role != 'admin' and session.user_id != user.user_id:
-            raise HTTPException(403, 'chat_session_forbidden')
+    @app.get("/auth/me", response_model=CurrentUserResponse, tags=["auth"])
+    def current_user(actor: Actor) -> CurrentUserResponse:
+        return CurrentUserResponse(
+            user_id=actor.user_id,
+            email=actor.email,
+            role=actor.role,
+            display_name=actor.display_name,
+        )
 
     def _repositories() -> tuple[
         SQLMLPredictionRepository, SQLAuditLogRepository
@@ -616,7 +599,6 @@ def create_app(
         SQLBriefRepository,
         SQLDecisionRepository,
         SQLLLMCallRepository,
-        SQLUserRepository,
     ]:
         if _session_factory is None:
             raise HTTPException(
@@ -627,16 +609,13 @@ def create_app(
             SQLBriefRepository(_session_factory),
             SQLDecisionRepository(_session_factory),
             SQLLLMCallRepository(_session_factory),
-            SQLUserRepository(_session_factory),
         )
 
     def _chat_repositories() -> tuple[
         SQLChatRepository,
         SQLMLPredictionRepository,
         SQLBriefRepository,
-        SQLUserRepository,
         SQLAuditLogRepository,
-        SQLLLMCallRepository,
     ]:
         if _session_factory is None:
             raise HTTPException(
@@ -647,9 +626,7 @@ def create_app(
             SQLChatRepository(_session_factory),
             SQLMLPredictionRepository(_session_factory),
             SQLBriefRepository(_session_factory),
-            SQLUserRepository(_session_factory),
             SQLAuditLogRepository(_session_factory),
-            SQLLLMCallRepository(_session_factory),
         )
 
     # M8: the brief service uses the shared LLM unless a test fake is
@@ -667,7 +644,7 @@ def create_app(
     )
 
     def _audit_evaluation(
-        action: str, entity_id: str | None, payload: dict[str, Any]
+        actor: Principal, action: str, entity_id: str | None, payload: dict[str, Any]
     ) -> None:
         """Best-effort audit for the read-only evaluation endpoints.
 
@@ -679,6 +656,7 @@ def create_app(
             return
         SQLAuditLogRepository(_session_factory).append(
             _audit_event(
+                actor,
                 action=action,
                 entity_id=entity_id,
                 entity="evaluation",
@@ -745,6 +723,7 @@ def create_app(
         summary="List published evaluation runs (read-only scorecards)",
     )
     def list_evaluations(
+        actor: Actor,
         limit: Annotated[
             int, Query(ge=1, le=EVALUATIONS_MAX_LIMIT)
         ] = EVALUATIONS_DEFAULT_LIMIT,
@@ -755,6 +734,7 @@ def create_app(
             key=lambda run: run["created_at"] or "", reverse=True
         )
         _audit_evaluation(
+            actor,
             action="evaluation_list",
             entity_id=None,
             payload={
@@ -776,7 +756,7 @@ def create_app(
         tags=["evaluations"],
         summary="Trigger one ml-data evaluation run in the background",
     )
-    def run_evaluation() -> EvaluationRunStartedOut:
+    def run_evaluation(actor: Actor) -> EvaluationRunStartedOut:
         _evaluations_root()  # 503 evaluations_dir_not_configured when empty
         try:
             run_id = eval_runner.start_run(
@@ -797,6 +777,7 @@ def create_app(
         except eval_runner.RunnerNotConfigured as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         _audit_evaluation(
+            actor,
             action="evaluation_run",
             entity_id=run_id,
             payload={"trigger": "ui", "judge_sample": settings.eval_judge_sample},
@@ -820,7 +801,7 @@ def create_app(
         tags=["evaluations"],
         summary="Full scorecards for one evaluation run, keyed by subject",
     )
-    def get_evaluation(run_id: str) -> EvaluationDetailOut:
+    def get_evaluation(run_id: str, actor: Actor) -> EvaluationDetailOut:
         if not _is_valid_run_id(run_id):
             raise HTTPException(
                 status_code=400,
@@ -839,6 +820,7 @@ def create_app(
                 subject = card["subject"]
                 reports[subject] = card
         _audit_evaluation(
+            actor,
             action="evaluation_read",
             entity_id=run_id,
             payload={"subjects": sorted(reports)},
@@ -857,6 +839,7 @@ def create_app(
         summary="Paginated prediction list for the advisor review queue",
     )
     def list_predictions(
+        actor: Actor,
         status: Annotated[str | None, Query(description="4-value status filter")] = None,
         code_module: Annotated[str | None, Query(max_length=8)] = None,
         code_presentation: Annotated[str | None, Query(max_length=8)] = None,
@@ -883,6 +866,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         audit_repo.append(
             _audit_event(
+                actor,
                 action="prediction_list",
                 entity_id=None,
                 payload={
@@ -906,11 +890,11 @@ def create_app(
     # Declared BEFORE /predictions/{code_module}/... so the literal
     # "stats" segment is never captured by a path parameter.
     @app.get('/predictions/{code_module}/{code_presentation}/{student_key}/brief', response_model=BriefOut | None, tags=['advisor'])
-    def latest_brief(code_module: str, code_presentation: str, student_key: str):
-        brief_repo, _, _, _ = _brief_repositories()
+    def latest_brief(code_module: str, code_presentation: str, student_key: str, actor: Actor):
+        brief_repo, _, _ = _brief_repositories()
         row = brief_repo.latest(code_module, code_presentation, student_key)
         _, audit_repo = _repositories()
-        audit_repo.append(_audit_event('brief_read', str(row.brief_id) if row else None, {}, entity='brief'))
+        audit_repo.append(_audit_event(actor, action='brief_read', entity_id=str(row.brief_id) if row else None, payload={}, entity='brief'))
         return _to_brief_out(row) if row else None
 
     @app.get(
@@ -920,6 +904,7 @@ def create_app(
         summary="Aggregate prediction counts for the dashboard stat cards",
     )
     def prediction_stats(
+        actor: Actor,
         status: Annotated[
             str | None, Query(description="Optional status filter: "
                                         "only narrows flagged_total")
@@ -939,6 +924,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         audit_repo.append(
             _audit_event(
+                actor,
                 action="prediction_stats",
                 entity_id=None,
                 payload={
@@ -968,6 +954,7 @@ def create_app(
         code_module: str,
         code_presentation: str,
         student_key: str,
+        actor: Actor,
     ) -> PredictionOut:
         prediction_repo, audit_repo = _repositories()
         record = prediction_repo.get(code_module, code_presentation, student_key)
@@ -975,6 +962,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="prediction_not_found")
         audit_repo.append(
             _audit_event(
+                actor,
                 action="prediction_detail",
                 entity_id=record.student_key,
                 payload={
@@ -1003,6 +991,7 @@ def create_app(
         code_module: str,
         code_presentation: str,
         student_key: str,
+        actor: Actor,
     ) -> PredictionActivityOut:
         data_dir = _oulad_data_dir()
         _, audit_repo = _repositories()
@@ -1018,6 +1007,7 @@ def create_app(
         )
         audit_repo.append(
             _audit_event(
+                actor,
                 action="prediction_activity",
                 entity_id=f"{code_module}/{code_presentation}/{student_key}",
                 payload={
@@ -1040,6 +1030,7 @@ def create_app(
     )
     def list_predictions_for_student(
         student_key: str,
+        actor: Actor,
         limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> PredictionPageOut:
@@ -1053,6 +1044,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         audit_repo.append(
             _audit_event(
+                actor,
                 action="prediction_student_lookup",
                 entity_id=student_key,
                 payload={"returned": len(page.items)},
@@ -1071,7 +1063,7 @@ def create_app(
         tags=["advisor"],
         summary="Generate (or regenerate) an advisor brief for one prediction",
     )
-    def generate_brief(body: BriefGenerateRequest) -> BriefOut:
+    def generate_brief(body: BriefGenerateRequest, actor: Actor) -> BriefOut:
         logger.info(
             "[API BRIEF] POST /briefs/generate: %s/%s/%s (llm_configured=%s)",
             body.code_module,
@@ -1080,7 +1072,7 @@ def create_app(
             llm_configured,
         )
         prediction_repo, audit_repo = _repositories()
-        brief_repo, _, llm_call_repo, _ = _brief_repositories()
+        brief_repo, _, llm_call_repo = _brief_repositories()
         record = prediction_repo.get(
             body.code_module, body.code_presentation, body.student_key
         )
@@ -1098,7 +1090,7 @@ def create_app(
                 prediction_ref, "llm_not_configured", status=STATUS_UNAVAILABLE
             )
 
-        content = _brief_content(result)
+        content = _brief_content(result, actor)
         citations = _cited_evidence(result)
         active = brief_repo.get_active(
             record.code_module, record.code_presentation, record.student_key
@@ -1106,7 +1098,8 @@ def create_app(
         if active is not None:
             # Regenerate: version+1 on the same brief row (mock behaviour).
             row = brief_repo.bump_version(
-                active.brief_id, active.version + 1, content, citations
+                active.brief_id, active.version + 1, content, citations,
+                created_by=actor.user_id,
             )
         else:
             version = brief_repo.next_version(
@@ -1124,7 +1117,7 @@ def create_app(
                     content=content,
                     citations=citations,
                     status="awaiting_review",
-                    created_by=current_user.get().user_id if current_user.get() else None,
+                    created_by=actor.user_id,
                 )
             )
 
@@ -1145,6 +1138,7 @@ def create_app(
             )
         audit_repo.append(
             _audit_event(
+                actor,
                 action="brief_generate",
                 entity_id=str(row.brief_id),
                 entity="brief",
@@ -1167,7 +1161,7 @@ def create_app(
         summary="One advisor brief by id",
     )
     def get_brief(brief_id: int) -> BriefOut:
-        brief_repo, _, _, _ = _brief_repositories()
+        brief_repo, _, _ = _brief_repositories()
         row = brief_repo.get(brief_id)
         if row is None:
             raise HTTPException(status_code=404, detail="brief_not_found")
@@ -1182,7 +1176,7 @@ def create_app(
             "evidence citations untouched)"
         ),
     )
-    def edit_brief(brief_id: int, body: dict[str, Any]) -> BriefOut:
+    def edit_brief(brief_id: int, body: dict[str, Any], actor: Actor) -> BriefOut:
         """Save advisor edits in place.
 
         Version is NOT bumped (only regeneration creates a new version),
@@ -1190,7 +1184,7 @@ def create_app(
         The edit is recorded in ``content`` (edited_at/edited_by/source_history)
         and in ``audit_logs`` (action ``brief_edit``).
         """
-        brief_repo, _, _, user_repo = _brief_repositories()
+        brief_repo, _, _ = _brief_repositories()
         _, audit_repo = _repositories()
         row = brief_repo.get(brief_id)
         if row is None:
@@ -1206,14 +1200,12 @@ def create_app(
                 ),
             )
 
-        # TODO(M6 auth): replace the system principal with the authenticated
-        # advisor; audit_logs.user_id is NOT NULL so an actor is required.
-        user_id = actor_id(user_repo)
         content = dict(row.content or {})
         content.update(updates)
         edited_at = datetime.now(timezone.utc).isoformat()
         content["edited_at"] = edited_at
-        content["edited_by"] = current_user.get().email if current_user.get() else SQLUserRepository.SYSTEM_EMAIL
+        content["edited_by"] = actor.email
+        content["edited_by_user_id"] = actor.user_id
         history = content.get("source_history")
         history = (
             [item for item in history if isinstance(item, str)]
@@ -1227,10 +1219,10 @@ def create_app(
         updated = brief_repo.update_content(brief_id, content)
         audit_repo.append(
             _audit_event(
+                actor,
                 action="brief_edit",
                 entity_id=str(brief_id),
                 entity="brief",
-                user_id=user_id,
                 payload={
                     "fields": sorted(updates),
                     "edited_at": edited_at,
@@ -1245,25 +1237,26 @@ def create_app(
         tags=["advisor"],
         summary="Record the advisor's accept/reject decision for a brief",
     )
-    def decide_brief(brief_id: int, body: BriefDecisionRequestBody) -> BriefDecisionOut:
+    def decide_brief(
+        brief_id: int, body: BriefDecisionRequestBody, actor: Actor
+    ) -> BriefDecisionOut:
         if body.decision not in ("accepted", "rejected"):
             raise HTTPException(
                 status_code=400,
                 detail="invalid_decision (must be 'accepted' or 'rejected')",
             )
-        brief_repo, decision_repo, _, user_repo = _brief_repositories()
+        brief_repo, decision_repo, _ = _brief_repositories()
         _, audit_repo = _repositories()
         row = brief_repo.get(brief_id)
         if row is None:
             raise HTTPException(status_code=404, detail="brief_not_found")
 
-        user_id = actor_id(user_repo)
         action = "accept" if body.decision == "accepted" else "reject"
         decision = decision_repo.save(
             DecisionRecord(
                 decision_id=None,
                 brief_id=brief_id,
-                user_id=user_id,
+                user_id=actor.user_id,
                 action=action,
                 feedback=body.feedback.strip() if body.feedback else None,
             )
@@ -1271,6 +1264,7 @@ def create_app(
         brief_repo.set_status(brief_id, "accepted" if action == "accept" else "rejected")
         audit_repo.append(
             _audit_event(
+                actor,
                 action="brief_decision",
                 entity_id=str(brief_id),
                 entity="brief",
@@ -1316,6 +1310,7 @@ def create_app(
     )
     def create_or_resume_chat_session(
         body: ChatSessionCreateRequest,
+        actor: Actor,
     ) -> ChatSessionOut:
         logger.info(
             "[API CHAT] POST /briefs/chat/sessions: student=%s (%s-%s)",
@@ -1323,7 +1318,7 @@ def create_app(
             body.code_module,
             body.code_presentation,
         )
-        chat_repo, pred_repo, _, user_repo, audit_repo, _ = _chat_repositories()
+        chat_repo, pred_repo, _, audit_repo = _chat_repositories()
         prediction = pred_repo.get(
             body.code_module, body.code_presentation, body.student_key
         )
@@ -1331,32 +1326,23 @@ def create_app(
             raise HTTPException(status_code=404, detail="prediction_not_found")
 
         context = _build_chat_context_for(prediction)
-        user_id = actor_id(user_repo)
         session_title = body.title or f"Tư vấn SV {body.student_key} ({body.code_module}-{body.code_presentation})"
         session_record = ChatSessionRecord(
             session_id=None,
             student_key=body.student_key,
             code_module=body.code_module,
             code_presentation=body.code_presentation,
-            user_id=user_id,
+            user_id=actor.user_id,
             title=session_title,
             status="active",
         )
 
-        if hasattr(chat_repo, "get_or_create_active_session"):
-            session_obj, created = chat_repo.get_or_create_active_session(session_record)
-        else:
-            active = chat_repo.get_active_session(
-                body.code_module, body.code_presentation, body.student_key
-            )
-            if active is not None:
-                return _to_chat_session_out(active, context)
-            session_obj = chat_repo.create_session(session_record)
-            created = True
+        session_obj, created = chat_repo.get_or_create_active_session(session_record)
 
         if created:
             audit_repo.append(
                 _audit_event(
+                    actor,
                     action="chat_session_create",
                     entity_id=str(session_obj.session_id),
                     entity="chat_session",
@@ -1375,12 +1361,9 @@ def create_app(
         tags=["advisor", "chat"],
         summary="Get details of a chat session",
     )
-    def get_chat_session(session_id: int) -> ChatSessionOut:
-        chat_repo, pred_repo, _, _, _, _ = _chat_repositories()
-        session = chat_repo.get_session(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail="chat_session_not_found")
-        require_session_access(session)
+    def get_chat_session(session_id: int, actor: Actor) -> ChatSessionOut:
+        chat_repo, pred_repo, _, _ = _chat_repositories()
+        session = _owned_chat_session(chat_repo, session_id, actor)
         prediction = pred_repo.get(
             session.code_module, session.code_presentation, session.student_key
         )
@@ -1395,14 +1378,12 @@ def create_app(
     )
     def list_chat_messages(
         session_id: int,
+        actor: Actor,
         limit: Annotated[int, Query(description="Limit messages", ge=1, le=200)] = 50,
         offset: Annotated[int, Query(description="Offset", ge=0)] = 0,
     ) -> list[ChatMessageOut]:
-        chat_repo, _, _, _, _, _ = _chat_repositories()
-        session = chat_repo.get_session(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail="chat_session_not_found")
-        require_session_access(session)
+        chat_repo, _, _, _ = _chat_repositories()
+        _owned_chat_session(chat_repo, session_id, actor)
         messages = chat_repo.list_messages(session_id, limit=limit, offset=offset)
         return [_to_chat_message_out(m) for m in messages]
 
@@ -1415,13 +1396,14 @@ def create_app(
     def send_chat_message(
         session_id: int,
         body: ChatMessageSendRequest,
+        actor: Actor,
     ) -> ChatMessageOut:
-        logger.info("[API CHAT] session=%s message_length=%s", session_id, len(body.content))
-        chat_repo, pred_repo, _, _, audit_repo, llm_repo = _chat_repositories()
-        session = chat_repo.get_session(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail="chat_session_not_found")
-        require_session_access(session)
+        logger.info(
+            "[API CHAT] POST /briefs/chat/sessions/%s/messages",
+            session_id,
+        )
+        chat_repo, pred_repo, _, audit_repo = _chat_repositories()
+        session = _owned_chat_session(chat_repo, session_id, actor)
         if session.status != "active":
             raise HTTPException(
                 status_code=400,
@@ -1457,7 +1439,7 @@ def create_app(
             user_message=body.content,
             history=history,
             context=context,
-            on_call=llm_repo.save,
+            on_call=SQLLLMCallRepository(_session_factory).save,
         )
 
         # 4. Store the assistant's response
@@ -1475,6 +1457,7 @@ def create_app(
         # 5. Log audit trail
         audit_repo.append(
             _audit_event(
+                actor,
                 action="chat_message_turn",
                 entity_id=str(session_id),
                 entity="chat_session",
@@ -1498,14 +1481,12 @@ def create_app(
     )
     def finalize_chat_to_brief(
         session_id: int,
+        actor: Actor,
         body: ChatFinalizeBriefRequest | None = None,
     ) -> BriefOut:
         logger.info("[API CHAT] POST /briefs/chat/sessions/%s/finalize-brief", session_id)
-        chat_repo, pred_repo, brief_repo, user_repo, audit_repo, llm_repo = _chat_repositories()
-        session = chat_repo.get_session(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail="chat_session_not_found")
-        require_session_access(session)
+        chat_repo, pred_repo, brief_repo, audit_repo = _chat_repositories()
+        session = _owned_chat_session(chat_repo, session_id, actor)
         if session.status != "active":
             raise HTTPException(
                 status_code=400,
@@ -1533,8 +1514,6 @@ def create_app(
         if body and body.advisor_notes:
             draft.limitations.append(f"Ghi chú cố vấn: {body.advisor_notes}")
 
-        user_id = actor_id(user_repo)
-
         # Build mock result for _brief_content
         from types import SimpleNamespace
         generation_result = SimpleNamespace(
@@ -1547,14 +1526,15 @@ def create_app(
         )
 
         # Save to briefs table
-        content = _brief_content(generation_result)
+        content = _brief_content(generation_result, actor)
         citations = _cited_evidence(generation_result)
         active = brief_repo.get_active(
             session.code_module, session.code_presentation, session.student_key
         )
         if active is not None:
             saved_brief = brief_repo.bump_version(
-                active.brief_id, active.version + 1, content, citations
+                active.brief_id, active.version + 1, content, citations,
+                created_by=actor.user_id,
             )
         else:
             version = brief_repo.next_version(
@@ -1572,13 +1552,13 @@ def create_app(
                     content=content,
                     citations=citations,
                     status="awaiting_review",
-                    created_by=user_id,
+                    created_by=actor.user_id,
                 )
             )
 
         for call in synthesis_calls:
             call.brief_id = saved_brief.brief_id
-            llm_repo.save(call)
+            SQLLLMCallRepository(_session_factory).save(call)
 
         # Update chat session status to finalized and link brief_id
         chat_repo.update_session(
@@ -1589,6 +1569,7 @@ def create_app(
 
         audit_repo.append(
             _audit_event(
+                actor,
                 action="chat_finalize_brief",
                 entity_id=str(saved_brief.brief_id),
                 entity="brief",
@@ -1645,23 +1626,32 @@ def create_app(
 
 
 def _audit_event(
+    actor: Principal,
     action: str,
     entity_id: str | None,
     payload: dict[str, Any],
     entity: str = "ml_prediction",
-    user_id: int | None = None,
 ) -> AuditLogRecord:
     return AuditLogRecord(
         log_id=None,
-        user_id=user_id if user_id is not None else (current_user.get().user_id if current_user.get() else None),
+        user_id=actor.user_id,
         action=action,
         entity=entity,
         entity_id=entity_id,
-        payload=payload,
+        payload={**payload, "actor_email": actor.email},
     )
 
 
-def _brief_content(result: Any) -> dict[str, Any]:
+def _owned_chat_session(
+    repository: SQLChatRepository, session_id: int, actor: Principal
+) -> ChatSessionRecord:
+    session = repository.get_session(session_id)
+    if session is None or session.user_id != actor.user_id:
+        raise HTTPException(status_code=404, detail="chat_session_not_found")
+    return session
+
+
+def _brief_content(result: Any, actor: Principal) -> dict[str, Any]:
     """Serialize a BriefGenerationResult into the briefs.content JSONB."""
     draft = result.draft
     return {
@@ -1681,6 +1671,7 @@ def _brief_content(result: Any) -> dict[str, Any]:
         "model_name": result.model_name,
         "latency_ms": result.latency_ms,
         "error_reason": result.error_reason,
+        "created_by_email": actor.email,
         "provenance": getattr(result, "provenance", None),
         # Fresh LLM content replaces any previous advisor edit: the new
         # version has not been edited yet and starts with a clean history.
@@ -1889,16 +1880,6 @@ def _validated_brief_edits(body: dict[str, Any]) -> dict[str, Any]:
             detail="invalid_edit_payload: " + "; ".join(errors),
         )
     return updates
-
-
-class AuthenticationController:
-    def login(self, email: str, password: str) -> dict[str, str]:
-        """TODO: authenticate, issue token, and audit the login attempt."""
-        raise NotImplementedError
-
-    def current_user(self, token: str) -> UserRecord:
-        """TODO: resolve the current user and enforce active-account policy."""
-        raise NotImplementedError
 
 
 class PredictionController:
