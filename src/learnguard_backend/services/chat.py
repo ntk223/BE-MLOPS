@@ -806,7 +806,14 @@ def _parse_chat_reply(raw: str) -> tuple[bool, dict[str, Any] | None]:
         payload = json.loads(stripped)
     except (ValueError, RecursionError):
         payload = _parse_json_object(stripped)
-        if not stripped.startswith("{") and (payload is None or "direct_answer" not in payload):
+        fenced_json = stripped.startswith("```") and (
+            payload is not None or stripped[3:].lstrip().lower().startswith(("json", "{", "["))
+        )
+        if (
+            not stripped.startswith("{")
+            and not fenced_json
+            and (payload is None or "direct_answer" not in payload)
+        ):
             return True, None
     if not (
         isinstance(payload, dict)

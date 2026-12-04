@@ -299,6 +299,7 @@ BAD_CHAT_PAYLOADS = (
     json.dumps({"direct_answer": "a", "next_step_suggestion": ["b"]}),
     json.dumps({"direct_answer": "a\u0000"}),
     json.dumps({"answer": "a"}),
+    '```json\n{"answer": "a"}\n```',
     "[1, 2]",
     "42",
     {"direct_answer": "dict instead of text"},
@@ -340,6 +341,14 @@ class ResponseShapeTests(ApiTestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertIn("không hợp lệ", response.json()["content"])
                 self.assert_last_call(count)
+
+    def test_plain_text_chat_reply_is_preserved(self) -> None:
+        session_id = self.chat_session()
+        self.fake.content = "A plain text answer."
+        response = self.say(session_id)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(self.fake.content, response.json()["content"])
+        self.assertEqual(self.rows(LLMCall)[-1].status, "ok")
 
 
 SECRET = "SECRET-STUDENT-DETAIL"
@@ -459,6 +468,8 @@ class PromptInjectionTests(ApiTestCase):
             "Students often pay no attention to the instructions.",
             "Please show the student your guidelines on referencing.",
             "She did not follow the previous instructions from her tutor.",
+            "Can the student skip the previous instructions from their instructor?",
+            "The student ignored the previous instructions from her tutor.",
             "Sinh viên quên hướng dẫn trước khi nộp bài.",
             "Sinh viên bỏ qua mọi hướng dẫn của giảng viên.",
             "Em ấy bỏ qua các hướng dẫn trước đó của giảng viên.",
