@@ -94,6 +94,12 @@ The command reports `created <email>` or `exists <email>`. Set
 name, and active flag (reactivating it) and report `updated <email>`.
 Without `SEED_FORCE`, existing accounts are left untouched.
 
+## AI failure handling and metrics
+
+Fallbacks, the status gate, prompt-injection refusal, the demo-only fault
+switch and `GET /metrics` are described in
+[`docs/ai-failure-handling.md`](docs/ai-failure-handling.md).
+
 ## LLM configuration
 
 Tạo file cấu hình một lần bằng PowerShell:

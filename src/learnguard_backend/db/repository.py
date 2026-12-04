@@ -133,6 +133,14 @@ class SQLMLPredictionRepository:
             scored_at=row.scored_at,
         )
 
+    def count_by_status(self) -> dict[str, int]:
+        """Row count per prediction status (aggregate only, for /metrics)."""
+        with self._session_factory() as session:
+            rows = session.execute(
+                select(MLPrediction.status, func.count()).group_by(MLPrediction.status)
+            ).all()
+            return {status: count for status, count in rows}
+
     def get(
         self, code_module: str, code_presentation: str, student_key: str
     ) -> MLPredictionRecord | None:

@@ -16,17 +16,28 @@ import logging
 from hashlib import sha256
 from pathlib import Path
 import re
-from typing import Any, Callable
+from collections.abc import Callable
 from time import perf_counter
-from learnguard_backend.db.models import LLMCallRecord
+from typing import Any
 
-from learnguard_backend.db.models import ChatMessageRecord
+from learnguard_backend.db.models import ChatMessageRecord, LLMCallRecord
 from learnguard_backend.services.briefs import (
+    INSUFFICIENT_DATA_NOTE,
+    PREDICTION_INSUFFICIENT_DATA,
+    PREDICTION_MANUAL_REVIEW,
+    PROVISIONAL_PREFIX,
+    STATUS_FALLBACK_REVIEW,
+    STATUS_GENERATED,
     AdvisorBriefDraft,
+    AdvisorBriefService,
     BriefEvidence,
-    BriefReason,
+    BriefGenerationResult,
+    _is_filled_text,
+    _is_text,
+    _is_text_list,
     _observed_for,
     _parse_json_object,
+    parse_brief_payload,
 )
 from learnguard_backend.services.chat_context import (
     _estimate_tokens,
@@ -239,6 +250,15 @@ FINALIZE_BRIEF_PROMPT = (
     '"support_suggestions": [str], "limitations": [str]}'
 )
 
+UNVERIFIED_CITATION_NOTE = (
+    "⚠️ Trích dẫn của trợ lý không khớp dữ liệu đầu vào: nội dung trên chưa "
+    "được kiểm chứng."
+)
+INVALID_REPLY_TEXT = (
+    "Phản hồi của mô hình AI không hợp lệ nên đã bị loại bỏ. Bạn có thể xem "
+    "trực tiếp các chỉ số đặc trưng trên thẻ hồ sơ sinh viên."
+)
+
 DEFAULT_QUICK_PROMPTS = [
     "Tại sao sinh viên này bị cảnh báo rủi ro cao?",
     "Hoạt động tương tác VLE của sinh viên qua các tuần (tuần 1 đến 4) như thế nào?",
@@ -414,8 +434,19 @@ class AdvisorChatService:
             with keys ``prediction``, ``activity``, ``guidelines``) or a
             *legacy* flat prediction context (from ``build_context()``).
 
+        ``on_call`` receives one record per LLM attempt (success or not).
+
         Returns: (content, cited_evidence, tokens_used, model_name)
         """
+        status = context.get("prediction", context).get("status")
+        if status == PREDICTION_INSUFFICIENT_DATA:
+            return INSUFFICIENT_DATA_NOTE, [], 0, "status_gate"
+        provisional = PROVISIONAL_PREFIX if status == PREDICTION_MANUAL_REVIEW else ""
+
+        def record(call_status: str, model: Any, response: Any = None) -> None:
+            if on_call is not None:
+                on_call(_llm_call_record(call_status, model, started_at, response))
+
         intent = classify_message_intent(user_message)
         directive = INTENT_DIRECTIVES.get(intent, INTENT_DIRECTIVES["general_analysis"])
         full_mode_instruction = f"{directive}\n{STRUCTURED_OUTPUT_PROMPT}"
@@ -474,18 +505,19 @@ class AdvisorChatService:
         messages.append({"role": "user", "content": user_message})
 
         logger.info(
-            "[AdvisorChat.reply] Generating reply for session %s (intent: %s, raw_history: %d msgs, safe_window: %d msgs, prompt: %r)",
+            "[AdvisorChat.reply] Generating reply for session %s (intent: %s, raw_history: %d msgs, safe_window: %d msgs, prompt_len: %d chars)",
             session_id,
             intent,
             len(history),
             len(safe_history),
-            "[content omitted]",
+            len(user_message),
         )
 
         # Dynamic max_tokens limit based on intent
         max_tokens_budget = DYNAMIC_MAX_TOKENS.get(intent, 450)
 
-        started = perf_counter()
+        started_at = perf_counter()
+        active_llm: Any = None
         try:
             llm = self._llm_service()
             active_llm = llm
@@ -502,50 +534,43 @@ class AdvisorChatService:
                 temperature=1.0,
                 response_format={"type": "json_object"},
             )
-            raw_content = getattr(response, "content", "")
-            raw_reply = str(raw_content) if raw_content is not None and not hasattr(raw_content, "_mock_return_value") else ""
+            raw_content = getattr(response, "content", None)
+            raw_reply = raw_content if isinstance(raw_content, str) else ""
             model_name = getattr(response, "model", None) or getattr(active_llm, "model_name", "unknown")
             usage = getattr(response, "usage", None)
-            total_tokens = getattr(usage, "total_tokens", 0) if usage and not hasattr(usage, "_mock_return_value") else 0
+            total_tokens = getattr(usage, "total_tokens", 0)
+            total_tokens = total_tokens if isinstance(total_tokens, int) else 0
             logger.info(
                 "[AdvisorChat.reply SUCCESS] Model '%s' replied (total_tokens: %d, raw_len: %d chars)",
                 model_name,
                 total_tokens,
                 len(raw_reply),
             )
-        except Exception as exc:  # Degrade gracefully, never 500
-            logger.exception(
-                "[AdvisorChat.reply ERROR] Failed to generate AI reply for session %s: %s",
+        except Exception as exc:  # noqa: BLE001 — degrade gracefully, never 500
+            logger.error(
+                "[AdvisorChat.reply ERROR] Failed to generate AI reply for session %s (%s)",
                 session_id,
-                exc,
+                type(exc).__name__,
             )
             reply_text = (
                 f"Trợ lý tạm thời không thể kết nối tới mô hình AI ({type(exc).__name__}). "
                 "Tuy nhiên, bạn có thể xem trực tiếp các chỉ số đặc trưng (SHAP signals) "
                 "và biểu đồ hoạt động tuần 1-4 trên thẻ hồ sơ sinh viên."
             )
-            if on_call:
-                on_call(LLMCallRecord(None, None, getattr(self._llm, 'model_name', 'unknown'),
-                    int((perf_counter() - started) * 1000), 'api_error'))
-            return reply_text, [], 0, "fallback"
-
-        if on_call:
-            on_call(LLMCallRecord(None, None, str(model_name),
-                int(getattr(response, 'latency_ms', None) or (perf_counter() - started) * 1000), 'ok' if raw_reply.strip() else 'validation_failed',
-                cost_usd=getattr(response, 'cost_usd', None),
-                prompt_tokens=getattr(usage, 'prompt_tokens', None),
-                completion_tokens=getattr(usage, 'completion_tokens', None)))
-
-        if not raw_reply.strip():
-            return 'Trợ lý chưa tạo được phản hồi hợp lệ. Cố vấn vui lòng kiểm tra dữ liệu và thử lại.', [], total_tokens, 'fallback'
+            record("api_error", getattr(active_llm, "model_name", "unconfigured"))
+            return provisional + reply_text, [], 0, "fallback"
 
         # Structured Output parsing & 100% precise cited evidence extraction
-        parsed = _parse_json_object(raw_reply)
+        valid, parsed = _parse_chat_reply(raw_reply)
+        if not valid:
+            record("validation_failed", model_name, response)
+            return provisional + INVALID_REPLY_TEXT, [], total_tokens, "fallback"
+        call_status = "ok"
         cited_evidence: list[dict[str, Any]] = []
 
-        if isinstance(parsed, dict) and "direct_answer" in parsed:
-            direct_ans = str(parsed.get("direct_answer", "")).strip()
-            next_step = str(parsed.get("next_step_suggestion", "")).strip()
+        if parsed is not None:
+            direct_ans = parsed["direct_answer"].strip()
+            next_step = parsed.get("next_step_suggestion", "").strip()
             cited_features_raw = parsed.get("cited_features", [])
 
             if next_step and next_step not in direct_ans:
@@ -553,11 +578,11 @@ class AdvisorChatService:
             else:
                 reply_text = direct_ans
 
-            if intent != "casual" and isinstance(cited_features_raw, list):
+            if intent != "casual":
                 top_signals = prediction_ctx.get("top_signals", [])
                 features = prediction_ctx.get("features", {})
                 for item in cited_features_raw:
-                    feat_key = str(item).strip()
+                    feat_key = item.strip()
                     if not feat_key:
                         continue
                     matched = next(
@@ -623,6 +648,9 @@ class AdvisorChatService:
                                     "unit": sem.get("don_vi", ""),
                                 }
                             )
+                if cited_features_raw and not cited_evidence:
+                    call_status = "validation_failed"
+                    reply_text = f"{reply_text}\n\n{UNVERIFIED_CITATION_NOTE}"
         else:
             # Fallback for plain-text response (e.g. from FakeLLM in unit tests)
             reply_text = raw_reply
@@ -649,7 +677,8 @@ class AdvisorChatService:
                             }
                         )
 
-        return reply_text, cited_evidence, total_tokens, model_name
+        record(call_status, model_name, response)
+        return provisional + reply_text, cited_evidence, total_tokens, model_name
 
     def finalize_to_brief(
         self,
@@ -659,6 +688,25 @@ class AdvisorChatService:
         on_call: Callable[[LLMCallRecord], None] | None = None,
     ) -> AdvisorBriefDraft:
         """Synthesize the conversation into an official AdvisorBriefDraft."""
+        draft = self.finalize(session_id, history, context, on_call=on_call).draft
+        assert draft is not None
+        return draft
+
+    def finalize(
+        self,
+        session_id: int,
+        history: list[ChatMessageRecord],
+        context: dict[str, Any],
+        on_call: Callable[[LLMCallRecord], None] | None = None,
+    ) -> BriefGenerationResult:
+        """Synthesize the conversation, applying the brief failure controls.
+
+        ``on_call`` receives one record per LLM attempt (success or not).
+        """
+        briefs = AdvisorBriefService()
+        raw_prediction = context.get("prediction", context)
+        if raw_prediction.get("status") == PREDICTION_INSUFFICIENT_DATA:
+            return briefs.make_insufficient_data(session_id, raw_prediction)
         if "prediction" in context:
             prediction_ctx = context["prediction"]
             system_content = format_system_message(context, CHAT_SYSTEM_PROMPT)
@@ -672,8 +720,9 @@ class AdvisorChatService:
 
         features = prediction_ctx.get("features", {})
         allowed_features = set(features.keys())
-        for sig in prediction_ctx.get("top_signals", []):
+        for sig in raw_prediction.get("top_signals", []):
             allowed_features.add(sig.get("feature_name", ""))
+        allowed_features.discard("")
 
         messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
 
@@ -706,79 +755,125 @@ class AdvisorChatService:
             len(history),
         )
 
-        started = perf_counter()
-        response = None
+        started_at = perf_counter()
+        llm: Any = None
+        response: Any = None
+        failure: str | None = None
+        content: Any = None
         try:
             llm = self._llm_service()
             logger.info("[AdvisorChat.finalize] Calling LLM model '%s'...", getattr(llm, "model_name", "unknown"))
             response = llm.complete(messages, temperature=1.0)
-            content_str = getattr(response, "content", None)
-            logger.info("[AdvisorChat.finalize] Output length: %s", len(content_str or ""))
-            parsed = _parse_json_object(content_str)
-        except Exception as exc:
-            logger.exception("[AdvisorChat.finalize ERROR] Failed to synthesize brief for session %s: %s", session_id, exc)
-            parsed = None
-
-        if on_call:
-            usage = getattr(response, 'usage', None)
-            on_call(LLMCallRecord(None, None, str(getattr(response, 'model', None) or 'chat_synthesizer'),
-                int(getattr(response, 'latency_ms', None) or (perf_counter() - started) * 1000),
-                'ok' if parsed else ('validation_failed' if response else 'api_error'),
-                cost_usd=getattr(response, 'cost_usd', None),
-                prompt_tokens=getattr(usage, 'prompt_tokens', None),
-                completion_tokens=getattr(usage, 'completion_tokens', None)))
-
-        if not parsed or not isinstance(parsed, dict):
-            # Fallback draft if synthesis fails
-            return AdvisorBriefDraft(
-                summary="Bản thảo tổng hợp từ phiên trao đổi cố vấn.",
-                generation_status='fallback_review',
-                reasons=[
-                    BriefReason(
-                        text="Tổng hợp dựa trên các câu hỏi và phân tích trong phiên hỏi đáp.",
-                        evidence_features=[],
-                    )
-                ],
-                evidence=[],
-                support_template_ids=["support_general_review"],
-                limitations=["Bản tổng hợp tự động cần cố vấn rà soát lại trước khi phê duyệt."],
+            content = getattr(response, "content", None)
+            logger.info(
+                "[AdvisorChat.finalize] Output received for session %s (%d chars)",
+                session_id,
+                len(content) if isinstance(content, str) else 0,
             )
+        except Exception as exc:  # noqa: BLE001 — degrade gracefully, never 500
+            logger.error(
+                "[AdvisorChat.finalize ERROR] Failed to synthesize brief for session %s (%s)",
+                session_id,
+                type(exc).__name__,
+            )
+            failure = f"llm_error ({type(exc).__name__})"
 
-        summary = str(parsed.get("summary") or "Bản tóm tắt can thiệp học vụ.")
-        reasons_raw = parsed.get("reasons") or []
-        reasons: list[BriefReason] = []
-        evidence_list: list[BriefEvidence] = []
-        cited_names: set[str] = set()
-
-        for r in reasons_raw:
-            if not isinstance(r, dict):
-                continue
-            text = str(r.get("text") or "")
-            ev_feats = [f for f in r.get("evidence_features") or [] if isinstance(f, str)]
-            valid_feats = [f for f in ev_feats if f in allowed_features or any(f.endswith(k) for k in allowed_features)]
-            if text:
-                reasons.append(BriefReason(text=text, evidence_features=valid_feats))
-                for vf in valid_feats:
-                    if vf not in cited_names:
-                        cited_names.add(vf)
-                        evidence_list.append(
-                            BriefEvidence(
-                                feature_name=vf,
-                                observed_value=_observed_for(vf, features),
-                            )
-                        )
-
-        suggestions = [
-            str(s) for s in parsed.get("support_suggestions") or [] if isinstance(s, str)
-        ]
-        limitations = [
-            str(lim) for lim in parsed.get("limitations") or [] if isinstance(lim, str)
-        ]
-
-        return AdvisorBriefDraft(
-            summary=summary,
-            reasons=reasons,
-            evidence=evidence_list,
-            support_template_ids=suggestions or ["support_advisor_followup"],
-            limitations=limitations,
+        call = _llm_call_record(
+            "api_error" if failure else "ok",
+            getattr(response, "model", None) or getattr(llm, "model_name", "unconfigured"),
+            started_at,
+            response,
         )
+        draft = parse_brief_payload(content)
+        if draft is None:
+            result = briefs.make_fallback(
+                session_id, failure or "llm_response_not_parseable", context=raw_prediction
+            )
+        else:
+            cited = {name for reason in draft.reasons for name in reason.evidence_features}
+            grounded = {name for name in cited if _is_allowed_citation(name, allowed_features)}
+            removed = briefs.remove_ungrounded_reasons(draft, grounded)
+            draft.evidence = [
+                BriefEvidence(feature_name=name, observed_value=_observed_for(name, features))
+                for name in dict.fromkeys(
+                    name for reason in draft.reasons for name in reason.evidence_features
+                )
+            ]
+            draft.support_template_ids = draft.support_template_ids or ["support_advisor_followup"]
+            result = BriefGenerationResult(
+                status=STATUS_FALLBACK_REVIEW if removed else STATUS_GENERATED,
+                error_reason="ungrounded_reasons_removed" if removed else None,
+                draft=draft,
+            )
+        result.model_name = call.model
+        result.latency_ms = call.latency_ms
+        result.cost_usd = call.cost_usd
+        result.prompt_tokens = call.prompt_tokens
+        result.completion_tokens = call.completion_tokens
+        result.llm_attempted = True
+        result.provenance = chat_provenance()
+        if result.draft is not None:
+            result.draft.generation_status = result.status
+        if on_call is not None:
+            call.status = (
+                "api_error" if failure
+                else "ok" if result.status == STATUS_GENERATED
+                else "validation_failed"
+            )
+            on_call(call)
+        return briefs.mark_provisional(result, raw_prediction)
+
+def _parse_chat_reply(raw: str) -> tuple[bool, dict[str, Any] | None]:
+    """``(valid, structured)``: ``structured`` is ``None`` for a plain-text
+    reply. Any JSON reply must match the structured reply shape."""
+    stripped = raw.strip()
+    if not stripped or not _is_text(stripped):
+        return False, None
+    try:
+        payload = json.loads(stripped)
+    except (ValueError, RecursionError):
+        payload = _parse_json_object(stripped)
+        fenced_json = stripped.startswith("```") and (
+            payload is not None or stripped[3:].lstrip().lower().startswith(("json", "{", "["))
+        )
+        if (
+            not stripped.startswith("{")
+            and not fenced_json
+            and (payload is None or "direct_answer" not in payload)
+        ):
+            return True, None
+    if not (
+        isinstance(payload, dict)
+        and _is_filled_text(payload.get("direct_answer"))
+        and _is_text(payload.get("next_step_suggestion", ""))
+        and _is_text_list(payload.get("cited_features", []))
+    ):
+        return False, None
+    return True, payload
+
+
+def _is_allowed_citation(name: str, allowed_features: set[str]) -> bool:
+    return name in allowed_features or any(name.endswith(k) for k in allowed_features)
+
+
+def _llm_call_record(
+    status: str, model: Any, started_at: float, response: Any = None
+) -> LLMCallRecord:
+    """Build an ``llm_calls`` record; tolerant of partial fake responses."""
+    usage = getattr(response, "usage", None)
+
+    def number(source: Any, name: str) -> Any:
+        value = getattr(source, name, None)
+        return value if isinstance(value, (int, float)) else None
+
+    latency = number(response, "latency_ms")
+    return LLMCallRecord(
+        call_id=None,
+        brief_id=None,
+        model=str(model),
+        latency_ms=int(latency if latency is not None else (perf_counter() - started_at) * 1000),
+        status=status,
+        cost_usd=number(response, "cost_usd"),
+        prompt_tokens=number(usage, "prompt_tokens"),
+        completion_tokens=number(usage, "completion_tokens"),
+    )

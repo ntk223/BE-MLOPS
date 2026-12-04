@@ -37,6 +37,10 @@ class BackendSettings:
     llm_max_input_tokens: int = 8000
     llm_max_output_tokens: int = 1000
     chat_history_window_pairs: int = 3
+    # Demo-only deterministic LLM fault switch: the mode is ignored unless the
+    # enable flag is set (docs/ai-failure-handling.md).
+    llm_fault_injection_enabled: bool = False
+    llm_fault_mode: str = ""
     ml_data_api_url: str = ""
     cors_origins: str = ""
     batch_dir: str = ""
@@ -57,6 +61,13 @@ class BackendSettings:
     # Raw OULAD CSV dataset (studentInfo.csv, studentVle.csv, ...) read by
     # GET /predictions/.../activity. Empty -> 503 oulad_data_not_configured.
     oulad_data_dir: str = ""
+
+    @property
+    def active_llm_fault_mode(self) -> str:
+        """The fault mode in effect; empty unless injection is enabled."""
+        if not self.llm_fault_injection_enabled:
+            return ""
+        return self.llm_fault_mode.strip().lower()
 
     @classmethod
     def from_environment(cls) -> "BackendSettings":
@@ -136,6 +147,8 @@ class BackendSettings:
             llm_max_input_tokens=max_input_tokens,
             llm_max_output_tokens=max_output_tokens,
             chat_history_window_pairs=chat_history_window_pairs,
+            llm_fault_injection_enabled=_read_bool("LLM_FAULT_INJECTION_ENABLED"),
+            llm_fault_mode=os.getenv("LLM_FAULT_MODE", ""),
             ml_data_api_url=os.getenv("ML_DATA_API_URL", ""),
             cors_origins=os.getenv(
                 "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"

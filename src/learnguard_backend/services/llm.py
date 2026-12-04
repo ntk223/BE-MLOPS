@@ -205,10 +205,9 @@ class LiteLLMClient:
             return self._complete_with(litellm, messages, request_options)
         except Exception as primary_error:
             logger.warning(
-                "[LLM PRIMARY ERROR] Model '%s' failed: %s: %s",
+                "[LLM PRIMARY ERROR] Model '%s' failed: %s",
                 self.model,
                 type(primary_error).__name__,
-                primary_error,
             )
             if self.fallback_client is None:
                 raise
@@ -223,10 +222,9 @@ class LiteLLMClient:
                 )
             except Exception as fallback_error:
                 logger.error(
-                    "[LLM FALLBACK ERROR] Fallback model '%s' also failed: %s: %s",
+                    "[LLM FALLBACK ERROR] Fallback model '%s' also failed: %s",
                     self.fallback_client.model,
                     type(fallback_error).__name__,
-                    fallback_error,
                 )
                 raise LLMFailoverError(
                     self.model,
@@ -254,10 +252,9 @@ class LiteLLMClient:
             return await self._acomplete_with(litellm, messages, request_options)
         except Exception as primary_error:
             logger.warning(
-                "[LLM ASYNC ERROR] Model '%s' failed: %s: %s",
+                "[LLM ASYNC ERROR] Model '%s' failed: %s",
                 self.model,
                 type(primary_error).__name__,
-                primary_error,
             )
             if self.fallback_client is None:
                 raise
@@ -272,10 +269,9 @@ class LiteLLMClient:
                 )
             except Exception as fallback_error:
                 logger.error(
-                    "[LLM ASYNC FALLBACK ERROR] Fallback model '%s' also failed: %s: %s",
+                    "[LLM ASYNC FALLBACK ERROR] Fallback model '%s' also failed: %s",
                     self.fallback_client.model,
                     type(fallback_error).__name__,
-                    fallback_error,
                 )
                 raise LLMFailoverError(
                     self.model,

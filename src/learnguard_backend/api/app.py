@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
@@ -57,9 +58,12 @@ from learnguard_backend.db.repository import (
     SQLLLMCallRepository,
     SQLMLPredictionRepository,
 )
+from learnguard_backend.observability import MetricsCollector, MetricsMiddleware
 from learnguard_backend.db.session import get_session_factory
 from learnguard_backend.db.entities import PREDICTION_STATUSES
 from learnguard_backend.services.briefs import (
+    STATUS_FALLBACK_REVIEW,
+    STATUS_GENERATED,
     STATUS_UNAVAILABLE,
     AdvisorBriefService,
     build_context,
@@ -69,6 +73,8 @@ from learnguard_backend.services.chat_context import (
     build_chat_context,
     resolve_feature_semantics,
 )
+from learnguard_backend.services.guardrails import detect_prompt_injection
+from learnguard_backend.services.llm_faults import FaultInjectingLLM, UnconfiguredLLM
 from learnguard_backend.services.student_activity import (
     STUDENT_ACTIVITY_CUTOFF_DAY,
     build_student_activity,
@@ -92,6 +98,18 @@ UNREACHABLE = "unreachable"
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 500
+
+# Any of these means the request came through a reverse proxy (the public
+# nginx /api path sets them and a client cannot remove them).
+PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded")
+MAX_FEEDBACK_LENGTH = 4000
+INJECTION_REFUSAL = {
+    "code": "PROMPT_INJECTION_REFUSED",
+    "message": (
+        "Nội dung bị từ chối vì có dấu hiệu cố thay đổi chỉ dẫn của trợ lý AI. "
+        "Vui lòng diễn đạt lại câu hỏi về hồ sơ học vụ."
+    ),
+}
 
 # Risk alert threshold for /predictions/stats: a scored prediction counts
 # as "above_threshold" at risk_score >= 0.6 — matches the frontend note
@@ -215,12 +233,13 @@ class BriefOut(BaseModel):
     latency_ms: int | None = None
     created_at: str | None = None
     edited_at: str | None = None  # set after an advisor edit (content.edited_at)
+    provisional: bool = False  # True for manual_review predictions
     review_status: str = 'awaiting_review'
 
 
 class BriefDecisionRequestBody(BaseModel):
     decision: str  # accepted | rejected (validated in-route for a 400)
-    feedback: str | None = Field(default=None, max_length=4000)
+    feedback: str | None = Field(default=None, max_length=MAX_FEEDBACK_LENGTH)
 
 
 class BriefDecisionOut(BaseModel):
@@ -543,6 +562,25 @@ def create_app(
         openapi_url="/openapi.json" if settings.docs_enabled else None,
     )
     app.state.settings = settings
+    metrics = MetricsCollector()
+    for status in ("ok", "validation_failed", "api_error"):
+        for operation in ("brief", "chat", "finalize"):
+            metrics.increment("learnguard_llm_calls_total", operation, status, amount=0)
+    for status in (STATUS_GENERATED, STATUS_FALLBACK_REVIEW, STATUS_UNAVAILABLE):
+        metrics.increment("learnguard_briefs_total", status, amount=0)
+    for action in ("accept", "reject"):
+        metrics.increment("learnguard_decisions_total", action, amount=0)
+    for field_name in (
+        "chat_message", "chat_title", "advisor_notes", "brief_edit", "decision_feedback"
+    ):
+        metrics.increment("learnguard_prompt_injection_refusals_total", field_name, amount=0)
+
+    if settings.active_llm_fault_mode:
+        llm_service = FaultInjectingLLM(settings.active_llm_fault_mode)
+        logger.warning(
+            "LLM FAULT INJECTION IS ON (mode=%s): no real LLM is called.",
+            settings.active_llm_fault_mode,
+        )
 
     _session_factory: sessionmaker[Session] | None = None
     if settings.database_url:
@@ -565,6 +603,8 @@ def create_app(
         allow_headers=["Authorization", "Content-Type"],
         max_age=600,
     )
+    # Added last so it is outermost and also counts auth rejections.
+    app.add_middleware(MetricsMiddleware, metrics=metrics)
 
     @app.post("/auth/login", response_model=TokenResponse, tags=["auth"])
     def login(body: LoginRequest, request: Request) -> TokenResponse:
@@ -629,19 +669,90 @@ def create_app(
             SQLAuditLogRepository(_session_factory),
         )
 
-    # M8: the brief service uses the shared LLM unless a test fake is
-    # injected. Without a configured LLM, generation degrades to
-    # ``unavailable`` instead of erroring.
-    brief_service = AdvisorBriefService(llm=llm_service)
-    chat_service = AdvisorChatService(
-        llm=llm_service,
-        max_history_pairs=settings.chat_history_window_pairs,
-        max_input_tokens=settings.llm_max_input_tokens,
-    )
+    # M8: the brief service uses the shared LLM unless a test fake or the
+    # fault switch is injected. Without a configured LLM, briefs and chat
+    # degrade to explicit fallbacks instead of erroring.
     llm_configured = (
         llm_service is not None
         or bool(settings.llm_api_key or settings.llm_fallback_model)
     )
+    brief_service = AdvisorBriefService(llm=llm_service)
+    chat_service = AdvisorChatService(
+        llm=llm_service if llm_configured else UnconfiguredLLM(),
+        max_history_pairs=settings.chat_history_window_pairs,
+        max_input_tokens=settings.llm_max_input_tokens,
+    )
+
+    def _save_llm_call(record: LLMCallRecord, operation: str) -> None:
+        if record.model == "unconfigured" and settings.llm_model:
+            record.model = settings.llm_model
+        _brief_repositories()[2].save(record)
+        metrics.increment("learnguard_llm_calls_total", operation, record.status)
+
+    def _save_brief_llm_call(
+        result: Any, brief_id: int | None, operation: str
+    ) -> None:
+        metrics.increment("learnguard_briefs_total", result.status)
+        if not result.llm_attempted:
+            return
+        _save_llm_call(
+            LLMCallRecord(
+                call_id=None,
+                brief_id=brief_id,
+                model=result.model_name or "unconfigured",
+                latency_ms=result.latency_ms or 0,
+                status=_llm_call_status(result),
+                cost_usd=result.cost_usd,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+            ),
+            operation,
+        )
+
+    def _refuse_prompt_injection(
+        actor: Principal,
+        field_name: str,
+        texts: list[str | None],
+        entity: str,
+        entity_id: str | None,
+    ) -> None:
+        """Refuse (400) and audit free text that looks like prompt injection.
+        The audit payload never contains the text itself."""
+        for value in texts:
+            rule = detect_prompt_injection(value)
+            if rule is None:
+                continue
+            _repositories()[1].append(
+                _audit_event(
+                    actor,
+                    action="prompt_injection_refused",
+                    entity_id=entity_id,
+                    entity=entity,
+                    payload={"field": field_name, "rule": rule, "length": len(value or "")},
+                )
+            )
+            metrics.increment("learnguard_prompt_injection_refusals_total", field_name)
+            raise HTTPException(status_code=400, detail=INJECTION_REFUSAL)
+
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics(request: Request) -> PlainTextResponse:
+        """Internal scraper endpoint (api:8000/metrics), hidden from proxies."""
+        if any(name in request.headers for name in PROXY_HEADERS):
+            raise HTTPException(status_code=404, detail="Not Found")
+        predictions: dict[str, int] | None = None
+        if _session_factory is not None:
+            try:
+                predictions = dict.fromkeys(PREDICTION_STATUSES, 0)
+                predictions.update(
+                    SQLMLPredictionRepository(_session_factory).count_by_status()
+                )
+            except Exception:  # a scrape must not fail on DB errors
+                logger.exception("[METRICS] Could not count predictions.")
+                predictions = None
+        return PlainTextResponse(
+            metrics.render(predictions),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     def _audit_evaluation(
         actor: Principal, action: str, entity_id: str | None, payload: dict[str, Any]
@@ -1072,7 +1183,7 @@ def create_app(
             llm_configured,
         )
         prediction_repo, audit_repo = _repositories()
-        brief_repo, _, llm_call_repo = _brief_repositories()
+        brief_repo, _, _ = _brief_repositories()
         record = prediction_repo.get(
             body.code_module, body.code_presentation, body.student_key
         )
@@ -1082,12 +1193,12 @@ def create_app(
         prediction_ref = (
             f"{record.code_module}/{record.code_presentation}/{record.student_key}"
         )
+        # Minimal PII-free context only (hashed student_key, aggregates).
         if llm_configured:
-            # Minimal PII-free context only (hashed student_key, aggregates).
             result = brief_service.generate(prediction_ref, build_context(record))
         else:
-            result = brief_service.make_fallback(
-                prediction_ref, "llm_not_configured", status=STATUS_UNAVAILABLE
+            result = brief_service.make_not_configured(
+                prediction_ref, build_context(record)
             )
 
         content = _brief_content(result, actor)
@@ -1121,21 +1232,7 @@ def create_app(
                 )
             )
 
-        if llm_configured:
-            llm_call_repo.save(
-                LLMCallRecord(
-                    call_id=None,
-                    brief_id=row.brief_id,
-                    model=result.model_name
-                    or settings.llm_model
-                    or "unknown",
-                    latency_ms=result.latency_ms or 0,
-                    status=_llm_call_status(result),
-                    cost_usd=result.cost_usd,
-                    prompt_tokens=result.prompt_tokens,
-                    completion_tokens=result.completion_tokens,
-                )
-            )
+        _save_brief_llm_call(result, row.brief_id, "brief")
         audit_repo.append(
             _audit_event(
                 actor,
@@ -1200,6 +1297,19 @@ def create_app(
                 ),
             )
 
+        _refuse_prompt_injection(
+            actor,
+            "brief_edit",
+            [
+                updates.get("summary"),
+                *(reason["text"] for reason in updates.get("reasons", [])),
+                *updates.get("support_suggestions", []),
+                *updates.get("limitations", []),
+            ],
+            "brief",
+            str(brief_id),
+        )
+
         content = dict(row.content or {})
         content.update(updates)
         edited_at = datetime.now(timezone.utc).isoformat()
@@ -1251,6 +1361,10 @@ def create_app(
         if row is None:
             raise HTTPException(status_code=404, detail="brief_not_found")
 
+        feedback = (body.feedback or "").strip() or None
+        _refuse_prompt_injection(
+            actor, "decision_feedback", [feedback], "brief", str(brief_id)
+        )
         action = "accept" if body.decision == "accepted" else "reject"
         decision = decision_repo.save(
             DecisionRecord(
@@ -1258,9 +1372,10 @@ def create_app(
                 brief_id=brief_id,
                 user_id=actor.user_id,
                 action=action,
-                feedback=body.feedback.strip() if body.feedback else None,
+                feedback=feedback,
             )
         )
+        metrics.increment("learnguard_decisions_total", action)
         brief_repo.set_status(brief_id, "accepted" if action == "accept" else "rejected")
         audit_repo.append(
             _audit_event(
@@ -1268,7 +1383,11 @@ def create_app(
                 action="brief_decision",
                 entity_id=str(brief_id),
                 entity="brief",
-                payload={"decision": body.decision, "action": action},
+                payload={
+                    "decision": body.decision,
+                    "action": action,
+                    "has_feedback": feedback is not None,
+                },
             )
         )
         decided_at = decision.decided_at or datetime.now(timezone.utc)
@@ -1325,6 +1444,9 @@ def create_app(
         if prediction is None:
             raise HTTPException(status_code=404, detail="prediction_not_found")
 
+        _refuse_prompt_injection(
+            actor, "chat_title", [body.title], "chat_session", None
+        )
         context = _build_chat_context_for(prediction)
         session_title = body.title or f"Tư vấn SV {body.student_key} ({body.code_module}-{body.code_presentation})"
         session_record = ChatSessionRecord(
@@ -1416,6 +1538,10 @@ def create_app(
         if prediction is None:
             raise HTTPException(status_code=404, detail="prediction_not_found")
 
+        # Refused text is never stored, so it cannot reach later LLM turns.
+        _refuse_prompt_injection(
+            actor, "chat_message", [body.content], "chat_session", str(session_id)
+        )
         context = _build_chat_context_for(prediction)
 
         # 1. Store the advisor's message
@@ -1439,7 +1565,7 @@ def create_app(
             user_message=body.content,
             history=history,
             context=context,
-            on_call=SQLLLMCallRepository(_session_factory).save,
+            on_call=lambda record: _save_llm_call(record, "chat"),
         )
 
         # 4. Store the assistant's response
@@ -1499,31 +1625,26 @@ def create_app(
         if prediction is None:
             raise HTTPException(status_code=404, detail="prediction_not_found")
 
+        _refuse_prompt_injection(
+            actor,
+            "advisor_notes",
+            [body.advisor_notes if body else None],
+            "chat_session",
+            str(session_id),
+        )
         context = _build_chat_context_for(prediction)
         history = chat_repo.recent_messages(session_id, limit=50)
-        synthesis_calls = []
 
-        # Synthesize into an AdvisorBriefDraft
-        draft = chat_service.finalize_to_brief(
+        # Synthesize into a brief result with the same failure controls
+        generation_result = chat_service.finalize(
             session_id=session_id,
             history=history,
             context=context,
-            on_call=synthesis_calls.append,
         )
-
-        if body and body.advisor_notes:
-            draft.limitations.append(f"Ghi chú cố vấn: {body.advisor_notes}")
-
-        # Build mock result for _brief_content
-        from types import SimpleNamespace
-        generation_result = SimpleNamespace(
-            status=draft.generation_status,
-            draft=draft,
-            model_name=synthesis_calls[-1].model if synthesis_calls else 'advisor_chat_synthesizer',
-            provenance=chat_provenance(),
-            latency_ms=synthesis_calls[-1].latency_ms if synthesis_calls else None,
-            error_reason=None,
-        )
+        if body and body.advisor_notes and generation_result.draft:
+            generation_result.draft.limitations.append(
+                f"Ghi chú cố vấn: {body.advisor_notes}"
+            )
 
         # Save to briefs table
         content = _brief_content(generation_result, actor)
@@ -1556,9 +1677,7 @@ def create_app(
                 )
             )
 
-        for call in synthesis_calls:
-            call.brief_id = saved_brief.brief_id
-            SQLLLMCallRepository(_session_factory).save(call)
+        _save_brief_llm_call(generation_result, saved_brief.brief_id, "finalize")
 
         # Update chat session status to finalized and link brief_id
         chat_repo.update_session(
@@ -1573,7 +1692,11 @@ def create_app(
                 action="chat_finalize_brief",
                 entity_id=str(saved_brief.brief_id),
                 entity="brief",
-                payload={"session_id": session_id},
+                payload={
+                    "session_id": session_id,
+                    "generation_status": generation_result.status,
+                    "error_reason": generation_result.error_reason,
+                },
             )
         )
 
@@ -1668,6 +1791,7 @@ def _brief_content(result: Any, actor: Principal) -> dict[str, Any]:
         ),
         "limitations": list(draft.limitations) if draft else [],
         "generation_status": result.status,
+        "provisional": result.provisional,
         "model_name": result.model_name,
         "latency_ms": result.latency_ms,
         "error_reason": result.error_reason,
@@ -1711,7 +1835,9 @@ def _llm_call_status(result: Any) -> str:
     """Map a generation result to the llm_calls.status enum."""
     if result.status == "generated":
         return "ok"
-    if result.error_reason and result.error_reason.startswith("llm_error"):
+    if result.error_reason and result.error_reason.startswith(
+        ("llm_error", "llm_not_configured")
+    ):
         return "api_error"
     return "validation_failed"
 
@@ -1801,6 +1927,7 @@ def _to_brief_out(record: BriefRecord) -> BriefOut:
         ),
         created_at=created_at.isoformat() if created_at else None,
         edited_at=raw_edited_at if isinstance(raw_edited_at, str) else None,
+        provisional=content.get("provisional") is True,
     )
 
 

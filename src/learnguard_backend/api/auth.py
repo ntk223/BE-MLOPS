@@ -27,6 +27,8 @@ DUMMY_HASH = "$2b$12$VaIGH2CrxzKGEpgn55C.NewgOpOmC8wpXWRm3kD9fEE8UE4TtoRZq"
 PUBLIC_ROUTES = {
     ("GET", "/health"), ("GET", "/docs"), ("GET", "/redoc"), ("GET", "/openapi.json"),
     ("POST", "/auth/login"),
+    # Scraper endpoint; the route itself 404s anything sent through a proxy.
+    ("GET", "/metrics"),
 }
 # Advisors may only use these route groups; admins may use every group.
 ADVISOR_ROUTE_GROUPS = {"auth", "predictions", "briefs"}
