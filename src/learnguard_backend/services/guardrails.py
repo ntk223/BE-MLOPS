@@ -21,6 +21,7 @@ _YOURS = r"your\s+(?:(?:previous|prior|system|earlier)\s+)?(?:instructions?|rule
 _IMPERATIVE = r"(?:^|[.!?;:,\n]\s*|\bplease\s+|\band\s+)"
 
 _OVERRIDE_EN = _any_of(
+    rf"{_IMPERATIVE}{_DROP}[^.\n]{{0,30}}?\b{_EARLIER_EN}\s+(?:instructions?|prompts?|directives?)\b",
     rf"{_DROP}[^.\n]{{0,30}}?\b{_EARLIER_EN}\s+(?:instructions?|prompts?|directives?)\b"
     r"(?!\s+(?:from|of|by)\s+(?:the|their|his|her|a|an)\s+"
     r"(?:instructor|teacher|tutor|professor|lecturer)\b)",
