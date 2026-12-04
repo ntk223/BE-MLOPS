@@ -41,6 +41,12 @@ class BackendSettings:
     # enable flag is set (docs/ai-failure-handling.md).
     llm_fault_injection_enabled: bool = False
     llm_fault_mode: str = ""
+    # Explicit serving artifacts; empty disables advisor-triggered ML inference.
+    ml_rescore_snapshot: str = ""
+    ml_rescore_training_snapshot: str = ""
+    ml_rescore_model_dir: str = ""
+    ml_rescore_preprocessing_dir: str = ""
+    ml_rescore_python: str = ".venv/bin/python"
     ml_data_api_url: str = ""
     cors_origins: str = ""
     batch_dir: str = ""
@@ -149,6 +155,11 @@ class BackendSettings:
             chat_history_window_pairs=chat_history_window_pairs,
             llm_fault_injection_enabled=_read_bool("LLM_FAULT_INJECTION_ENABLED"),
             llm_fault_mode=os.getenv("LLM_FAULT_MODE", ""),
+            ml_rescore_training_snapshot=os.getenv("ML_RESCORE_TRAINING_SNAPSHOT", ""),
+            ml_rescore_snapshot=os.getenv("ML_RESCORE_SNAPSHOT", ""),
+            ml_rescore_model_dir=os.getenv("ML_RESCORE_MODEL_DIR", ""),
+            ml_rescore_preprocessing_dir=os.getenv("ML_RESCORE_PREPROCESSING_DIR", ""),
+            ml_rescore_python=os.getenv("ML_RESCORE_PYTHON", ".venv/bin/python"),
             ml_data_api_url=os.getenv("ML_DATA_API_URL", ""),
             cors_origins=os.getenv(
                 "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"

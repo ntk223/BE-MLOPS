@@ -291,3 +291,12 @@ student_key = sha256( "learnguard:prediction-batch.v1:{code_module}:{code_presen
 | Spec seam M5 → backend | `project/docs/REPOSITORY_LAYOUT.md` |
 | ERD thiết kế gốc | `project/docs/system-design.md` §3.7, `project/docs/diagrams/10-m7-db.mmd` |
 | DTO backend hiện hành | `backend/src/learnguard_backend/db/models.py` |
+
+## Bổ sung: cập nhật dự đoán có xác nhận (04/12/2026)
+
+Ngoại lệ cho các quy tắc read-only nêu trên: duy nhất `RescoringService.confirm`
+được UPDATE một dự đoán hiện hữu bằng đầu ra worker ML do server cấu hình,
+trong giao dịch khóa dòng, kiểm phiên bản cũ, lưu lịch sử và audit. Không nhận
+điểm/đặc trưng từ client, không INSERT/DELETE/DDL trên bảng ML. Repository đọc
+thông thường vẫn read-only. Bảng `prediction_rescores` thuộc backend. Xem
+[PREDICTION_REFRESH.md](PREDICTION_REFRESH.md) để triển khai đồng bộ.

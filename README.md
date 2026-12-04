@@ -5,8 +5,8 @@ Git repository riêng cho M6 API, M7 persistence, M8 advisor brief và phần au
 ## Boundaries
 
 - Backend phục vụ advisor dashboard; không có endpoint dành cho sinh viên hay hành động tự động tới sinh viên.
-- M4/M5 batch ML và M1–M3 data engineering thuộc repository `project` hiện tại.
-- Backend đọc prediction đã được batch ghi vào persistence. Khi tách deployment, trao đổi qua API hoặc schema/event contract đã version hóa; không import mã Python nội bộ từ repo ML/data.
+- M4/M5 batch ML và M1–M3 data engineering thuộc repository `ml-data`.
+- Backend đọc prediction đã được batch ghi vào persistence; riêng luồng dự đoán lại có xác nhận được phép cập nhật một dòng kèm lịch sử theo [hợp đồng bổ sung](docs/PREDICTION_REFRESH.md). Khi tách deployment, trao đổi qua API hoặc schema/event contract đã version hóa; không import mã Python nội bộ từ repo ML/data.
 - M8 chạy trong tiến trình backend theo system design; LLM chỉ nhận context tối thiểu và brief luôn qua advisor review.
 
 ## Module map
@@ -140,3 +140,15 @@ result = llm.complete(
 ```
 
 Gọi `complete(messages, ...)` hoặc `await acomplete(messages, ...)`; các tùy chọn riêng của model/provider có thể truyền tiếp dưới dạng keyword arguments. Kết quả bao gồm nội dung, model thực tế, usage, latency và cost nếu provider cung cấp. Khi fallback được cấu hình, lỗi provider chính sẽ kích hoạt thử model fallback; nếu cả hai thất bại, client ném `LLMFailoverError` và giữ nguyên lỗi của từng provider để chẩn đoán. Nếu không cấu hình fallback, lỗi provider chính được truyền lại như trước. Các thay đổi environment được áp dụng sau khi khởi động lại backend. `tenacity` được khai báo trực tiếp vì LiteLLM cần dependency này để thực hiện retry trong một số luồng lỗi.
+
+## Dự đoán lại theo yêu cầu cố vấn
+
+Đã có luồng tính lại → xem trước → xác nhận → lưu lịch sử trong hồ sơ sinh viên.
+ML chạy bằng subprocess trong repo `ml-data`, dùng mô hình/bộ xử lý đã được
+quản trị cấu hình và dữ liệu cuối ngày 27. Không huấn luyện hay gọi LLM.
+Chỉ người tạo bản xem trước được xác nhận; bản xem trước có hạn 15 phút, kiểm
+tra đồng thời và lưu dự đoán/nhật ký/trạng thái tóm tắt trong cùng giao dịch.
+
+Cần `alembic upgrade head` (revision `5c6d7e8f9012`) và các biến `ML_RESCORE_*`.
+Xem [cấu hình, API và cách kiểm thử](docs/PREDICTION_REFRESH.md). Chưa cấu hình
+thì API trả 503; không tự chọn mô hình benchmark hoặc chuyển sang mock.

@@ -1,7 +1,7 @@
 """M6 API application: FastAPI app factory, health route, advisor endpoints.
 
 Reads the pipeline-owned ``ml_predictions`` table (read-only —
-DB_CONTRACT.md v1.0 rev2). Every prediction access is written to
+DB_CONTRACT.md v1.0 rev2, with confirmed-refresh UPDATE exception). Every prediction access is written to
  ``audit_logs`` with the authenticated actor.
 """
 
@@ -68,6 +68,7 @@ from learnguard_backend.services.briefs import (
     AdvisorBriefService,
     build_context,
 )
+from learnguard_backend.services.rescoring import RescoringService
 from learnguard_backend.services.chat import AdvisorChatService, chat_provenance
 from learnguard_backend.services.chat_context import (
     build_chat_context,
@@ -235,6 +236,7 @@ class BriefOut(BaseModel):
     edited_at: str | None = None  # set after an advisor edit (content.edited_at)
     provisional: bool = False  # True for manual_review predictions
     review_status: str = 'awaiting_review'
+    prediction_stale: bool = False
 
 
 class BriefDecisionRequestBody(BaseModel):
@@ -998,6 +1000,15 @@ def create_app(
             offset=page.offset,
         )
 
+    def _current_brief_out(row):
+        result = _to_brief_out(row)
+        repo, _ = _repositories()
+        prediction = repo.get(row.code_module, row.code_presentation, row.student_key)
+        source_run = (row.content or {}).get('prediction_run_id')
+        if prediction and source_run and source_run != prediction.run_id:
+            result.prediction_stale = True
+        return result
+
     # Declared BEFORE /predictions/{code_module}/... so the literal
     # "stats" segment is never captured by a path parameter.
     @app.get('/predictions/{code_module}/{code_presentation}/{student_key}/brief', response_model=BriefOut | None, tags=['advisor'])
@@ -1006,7 +1017,7 @@ def create_app(
         row = brief_repo.latest(code_module, code_presentation, student_key)
         _, audit_repo = _repositories()
         audit_repo.append(_audit_event(actor, action='brief_read', entity_id=str(row.brief_id) if row else None, payload={}, entity='brief'))
-        return _to_brief_out(row) if row else None
+        return _current_brief_out(row) if row else None
 
     @app.get(
         "/predictions/stats",
@@ -1085,6 +1096,22 @@ def create_app(
             )
         )
         return _to_out(record)
+
+    def _rescoring():
+        _repositories()  # shared database readiness check
+        return RescoringService(_session_factory, settings)
+
+    @app.post("/predictions/{code_module}/{code_presentation}/{student_key}/rescore", tags=["advisor"])
+    def preview_rescore(code_module: str, code_presentation: str, student_key: str, actor: Actor):
+        return _rescoring().preview((code_module, code_presentation, student_key), actor)
+
+    @app.post("/predictions/{code_module}/{code_presentation}/{student_key}/rescore/{request_id}/confirm", tags=["advisor"])
+    def confirm_rescore(code_module: str, code_presentation: str, student_key: str, request_id: str, actor: Actor):
+        return _rescoring().confirm((code_module, code_presentation, student_key), request_id, actor)
+
+    @app.get("/predictions/{code_module}/{code_presentation}/{student_key}/rescores", tags=["advisor"])
+    def rescore_history(code_module: str, code_presentation: str, student_key: str, actor: Actor):
+        return _rescoring().history((code_module, code_presentation, student_key))
 
     # Declared AFTER /predictions/{code_module}/{code_presentation}/
     # {student_key}: this route is one segment longer, so it never clashes
@@ -1202,6 +1229,7 @@ def create_app(
             )
 
         content = _brief_content(result, actor)
+        content["prediction_run_id"] = record.run_id
         citations = _cited_evidence(result)
         active = brief_repo.get_active(
             record.code_module, record.code_presentation, record.student_key
@@ -1249,7 +1277,7 @@ def create_app(
                 },
             )
         )
-        return _to_brief_out(row)
+        return _current_brief_out(row)
 
     @app.get(
         "/briefs/{brief_id}",
@@ -1262,7 +1290,7 @@ def create_app(
         row = brief_repo.get(brief_id)
         if row is None:
             raise HTTPException(status_code=404, detail="brief_not_found")
-        return _to_brief_out(row)
+        return _current_brief_out(row)
 
     @app.put(
         "/briefs/{brief_id}",
@@ -1339,7 +1367,7 @@ def create_app(
                 },
             )
         )
-        return _to_brief_out(updated)
+        return _current_brief_out(updated)
 
     @app.post(
         "/briefs/{brief_id}/decision",
@@ -1361,6 +1389,8 @@ def create_app(
         if row is None:
             raise HTTPException(status_code=404, detail="brief_not_found")
 
+        if _current_brief_out(row).prediction_stale:
+            raise HTTPException(409, 'brief_prediction_stale_regenerate_required')
         feedback = (body.feedback or "").strip() or None
         _refuse_prompt_injection(
             actor, "decision_feedback", [feedback], "brief", str(brief_id)
@@ -1648,6 +1678,7 @@ def create_app(
 
         # Save to briefs table
         content = _brief_content(generation_result, actor)
+        content["prediction_run_id"] = prediction.run_id
         citations = _cited_evidence(generation_result)
         active = brief_repo.get_active(
             session.code_module, session.code_presentation, session.student_key
@@ -1700,7 +1731,7 @@ def create_app(
             )
         )
 
-        return _to_brief_out(saved_brief)
+        return _current_brief_out(saved_brief)
 
     @app.get(
         "/audit-logs",
@@ -1928,6 +1959,7 @@ def _to_brief_out(record: BriefRecord) -> BriefOut:
         created_at=created_at.isoformat() if created_at else None,
         edited_at=raw_edited_at if isinstance(raw_edited_at, str) else None,
         provisional=content.get("provisional") is True,
+        prediction_stale=content.get("prediction_stale") is True,
     )
 
 

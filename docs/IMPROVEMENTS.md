@@ -36,3 +36,19 @@ Chat ghi call telemetry cho reply và finalize; finalize lỗi có trạng thái
 Unit/regression: `python -m unittest discover -s tests -v`. Test auth kiểm tra token hết hạn/sai claims, user inactive, RBAC và quyền phiên chat. Integration cần PostgreSQL test riêng tại localhost:5432 với user/database learnguard; nạp db_seed_full.sql và chạy migration. Test seed kỳ vọng 15.724 predictions như file SQL hiện có. Test raw activity được bỏ qua khi không có OULAD local. Tuyệt đối không nạp SQL seed vào database đang vận hành vì file seed có DROP TABLE.
 
 CI dựng PostgreSQL riêng và chạy test với provider giả. CI chưa được chạy trên GitHub cho tới khi thay đổi được push. Không coi test fake-provider là bằng chứng về chất lượng câu trả lời của provider thật.
+
+## Cập nhật dự đoán ML có xác nhận
+
+Đã bổ sung ba API ở nhóm `/predictions`: xem trước, xác nhận và lịch sử. Xem
+[PREDICTION_REFRESH.md](PREDICTION_REFRESH.md). Ngoại lệ ghi dự đoán được giới hạn
+ở xác nhận đầu ra do worker ML trên máy chủ tạo; repository đọc giữ nguyên.
+Tóm tắt trả thêm `prediction_stale`; bản mới ghi `prediction_run_id`. Tóm tắt
+cũ không được chấp nhận/từ chối sau khi dự đoán đổi; các phiên chat đang hoạt
+động được lưu trữ để phiên mới lấy ngữ cảnh mới. Không tự tạo tóm tắt bằng LLM.
+
+Bằng chứng 04/12: nhóm hồi quy backend 60 kiểm thử đạt; PostgreSQL tạm 14 kiểm
+thử đạt (gồm migration, khóa xác nhận đồng thời và xác nhận lặp); 3 kiểm thử ML
+đạt với artifact XGBoost thật; 8 suite frontend và build đạt. Đây là các nhóm
+kiểm thử có phạm vi riêng và có giao nhau, không cộng thành tổng toàn dự án.
+Log nằm trong workspace `evaluation-2026-12-04/rescoring/`. Không ghi DB vận
+hành, không gọi LLM ngoài, chưa xác nhận triển khai tính năng trên OCI.

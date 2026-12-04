@@ -2,7 +2,8 @@
 
 - ``MLPrediction`` maps the pipeline-owned ``ml_predictions`` table
   (contract: ml-data/docs/M5_PREDICTION_BATCH.md §4). Backend only SELECTs —
-  no INSERT/UPDATE/DDL code path exists and none may be added.
+  no INSERT/DDL code path exists; confirmed ML refresh is the narrow
+  UPDATE exception documented in docs/PREDICTION_REFRESH.md.
 - All other tables are backend-owned and managed via Alembic.
 - The dataclass records in db/models.py stay as DTO contracts for services.
 """
@@ -58,8 +59,9 @@ class Base(DeclarativeBase):
 class MLPrediction(Base):
     """Read-only mapping of ``ml_predictions`` (ml-data/docs/M5_PREDICTION_BATCH.md §4).
 
-    PK (code_module, code_presentation, student_key) — always the latest run
-    thanks to upsert semantics. NEVER write to this table from the backend.
+    PK (code_module, code_presentation, student_key) — always the latest run.
+    Only RescoringService.confirm may UPDATE a server-produced ML refresh;
+    all normal repositories remain read-only.
     """
 
     __tablename__ = "ml_predictions"
@@ -348,3 +350,20 @@ __all__ = [
     "User",
     "USER_ROLES",
 ]
+
+
+class PredictionRescore(Base):
+    """Durable preview and append-only history for confirmed ML refreshes."""
+    __tablename__ = "prediction_rescores"
+    __table_args__ = (Index("ix_rescores_profile", "code_module", "code_presentation", "student_key", "created_at"),)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    code_module: Mapped[str] = mapped_column(String(8), nullable=False)
+    code_presentation: Mapped[str] = mapped_column(String(8), nullable=False)
+    student_key: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_id: Mapped[int] = mapped_column(BIGINT, ForeignKey("users.user_id"), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    before_json: Mapped[str] = mapped_column(Text, nullable=False)
+    after_json: Mapped[str] = mapped_column(Text, nullable=False)
+    artifact_stamp: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    confirmed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
