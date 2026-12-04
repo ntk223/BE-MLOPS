@@ -134,7 +134,7 @@ curl -s $API/briefs/$ID/decision -H "$AUTH" -H "$JSON" \
   -d '{"decision":"rejected","feedback":"Prediction is wrong: coursework was submitted offline."}' | jq
 ```
 
-`feedback` is optional (at most 2000 characters) and is stored in
+`feedback` is optional (at most 4000 characters) and is stored in
 `decisions.feedback`, an existing column, so no migration is needed. The audit
 payload records only `has_feedback`.
 

@@ -2,7 +2,7 @@
 
 - [x] Chốt API contract version đầu tiên với frontend và ML/data batch (DB_CONTRACT.md).
 - [x] Implement FastAPI app factory, health route và request validation.
-- [ ] Implement login, JWT expiry, RBAC advisor/admin và bootstrap user policy.
+- [x] Implement login, JWT expiry, RBAC advisor/admin và bootstrap user CLI.
 - [x] Implement student list/detail và filter/sort/pagination (/predictions, /stats, /activity).
 - [x] Implement brief generate/read/edit-version/decision workflow (/briefs/...).
 - [x] Implement SQLAlchemy entities, migration, repository và transaction boundaries.

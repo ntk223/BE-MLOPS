@@ -68,7 +68,7 @@ from learnguard_backend.services.briefs import (
     AdvisorBriefService,
     build_context,
 )
-from learnguard_backend.services.chat import AdvisorChatService
+from learnguard_backend.services.chat import AdvisorChatService, chat_provenance
 from learnguard_backend.services.chat_context import (
     build_chat_context,
     resolve_feature_semantics,
@@ -102,7 +102,7 @@ MAX_PAGE_SIZE = 500
 # Any of these means the request came through a reverse proxy (the public
 # nginx /api path sets them and a client cannot remove them).
 PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded")
-MAX_FEEDBACK_LENGTH = 2000
+MAX_FEEDBACK_LENGTH = 4000
 INJECTION_REFUSAL = {
     "code": "PROMPT_INJECTION_REFUSED",
     "message": (
@@ -234,6 +234,7 @@ class BriefOut(BaseModel):
     created_at: str | None = None
     edited_at: str | None = None  # set after an advisor edit (content.edited_at)
     provisional: bool = False  # True for manual_review predictions
+    review_status: str = 'awaiting_review'
 
 
 class BriefDecisionRequestBody(BaseModel):
@@ -455,6 +456,8 @@ def _overall_status(summary: dict[str, int]) -> str:
         return "fail"
     if summary.get("warn", 0) > 0:
         return "warn"
+    if summary.get("pass", 0) == 0:
+        return "skipped"
     return "pass"
 
 
@@ -997,6 +1000,14 @@ def create_app(
 
     # Declared BEFORE /predictions/{code_module}/... so the literal
     # "stats" segment is never captured by a path parameter.
+    @app.get('/predictions/{code_module}/{code_presentation}/{student_key}/brief', response_model=BriefOut | None, tags=['advisor'])
+    def latest_brief(code_module: str, code_presentation: str, student_key: str, actor: Actor):
+        brief_repo, _, _ = _brief_repositories()
+        row = brief_repo.latest(code_module, code_presentation, student_key)
+        _, audit_repo = _repositories()
+        audit_repo.append(_audit_event(actor, action='brief_read', entity_id=str(row.brief_id) if row else None, payload={}, entity='brief'))
+        return _to_brief_out(row) if row else None
+
     @app.get(
         "/predictions/stats",
         response_model=PredictionStatsOut,
@@ -1018,7 +1029,7 @@ def create_app(
                 status=status,
                 code_module=code_module,
                 code_presentation=code_presentation,
-                threshold=RISK_ALERT_THRESHOLD,
+                threshold=None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1546,7 +1557,7 @@ def create_app(
         )
 
         # 2. Retrieve conversation history
-        history = chat_repo.list_messages(session_id, limit=20)
+        history = chat_repo.recent_messages(session_id, limit=2 * settings.chat_history_window_pairs + 1)
 
         # 3. Call chat service for assistant reply
         reply_content, cited_evidence, tokens_used, model_name = chat_service.reply(
@@ -1554,7 +1565,7 @@ def create_app(
             user_message=body.content,
             history=history,
             context=context,
-            on_llm_call=lambda record: _save_llm_call(record, "chat"),
+            on_call=lambda record: _save_llm_call(record, "chat"),
         )
 
         # 4. Store the assistant's response
@@ -1579,6 +1590,7 @@ def create_app(
                 payload={
                     "advisor_msg_length": len(body.content),
                     "reply_length": len(reply_content),
+                    "provenance": chat_provenance(),
                     "model": model_name,
                     "tokens_used": tokens_used,
                 },
@@ -1621,7 +1633,7 @@ def create_app(
             str(session_id),
         )
         context = _build_chat_context_for(prediction)
-        history = chat_repo.list_messages(session_id, limit=50)
+        history = chat_repo.recent_messages(session_id, limit=50)
 
         # Synthesize into a brief result with the same failure controls
         generation_result = chat_service.finalize(
@@ -1784,6 +1796,7 @@ def _brief_content(result: Any, actor: Principal) -> dict[str, Any]:
         "latency_ms": result.latency_ms,
         "error_reason": result.error_reason,
         "created_by_email": actor.email,
+        "provenance": getattr(result, "provenance", None),
         # Fresh LLM content replaces any previous advisor edit: the new
         # version has not been edited yet and starts with a clean history.
         "edited_at": None,
@@ -1807,7 +1820,7 @@ def _cited_evidence(result: Any) -> list[dict[str, Any]]:
             friendly_name = sem.get("ten", evidence.feature_name)
             evidence_out.append(
                 {
-                    "feature_name": friendly_name,
+                    "feature_name": evidence.feature_name,
                     "display_name": friendly_name,
                     "raw_feature_name": evidence.feature_name,
                     "observed_value": evidence.observed_value,
@@ -1889,6 +1902,7 @@ def _to_brief_out(record: BriefRecord) -> BriefOut:
         student_key=record.student_key,
         version=record.version,
         status=str(content.get("generation_status") or STATUS_UNAVAILABLE),
+        review_status=record.status,
         summary=str(content.get("summary") or ""),
         reasons=reasons,
         support_suggestions=[

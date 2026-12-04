@@ -17,6 +17,15 @@ jobs:
     name: Backend tests (pytest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: learnguard
+          POSTGRES_PASSWORD: learnguard
+          POSTGRES_DB: learnguard
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -29,6 +38,14 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . pytest httpx
+          python -m pip install -e '.[dev]'
+      - name: Seed disposable CI database
+        env:
+          PGPASSWORD: learnguard
+        run: psql -h localhost -U learnguard -d learnguard -v ON_ERROR_STOP=1 -f db_seed_full.sql
+      - name: Apply migrations
+        env:
+          DATABASE_URL: postgresql+psycopg://learnguard:learnguard@localhost:5432/learnguard
+        run: alembic upgrade head
       - name: Run tests
         run: python -m pytest -q

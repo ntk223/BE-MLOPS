@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import logging
+from hashlib import sha256
+from pathlib import Path
 import re
 from collections.abc import Callable
 from time import perf_counter
@@ -368,6 +370,16 @@ def prune_history_to_fit_token_budget(
     return selected
 
 
+def chat_provenance() -> dict[str, str]:
+    template = CHAT_SYSTEM_PROMPT + STRUCTURED_OUTPUT_PROMPT + json.dumps(INTENT_DIRECTIVES, sort_keys=True, ensure_ascii=False)
+    try:
+        guidelines = Path(__file__).with_name('advisor_guidelines.md').read_bytes()
+    except OSError:
+        guidelines = b''
+    return {'prompt_sha256': sha256(template.encode()).hexdigest(),
+            'guidelines_sha256': sha256(guidelines).hexdigest()}
+
+
 class AdvisorChatService:
     """Orchestrates advisor Q&A interactions grounded in student prediction context."""
 
@@ -411,7 +423,7 @@ class AdvisorChatService:
         user_message: str,
         history: list[ChatMessageRecord],
         context: dict[str, Any],
-        on_llm_call: Callable[[LLMCallRecord], None] | None = None,
+        on_call: Callable[[LLMCallRecord], None] | None = None,
     ) -> tuple[str, list[dict[str, Any]], int, str]:
         """Generate a contextual reply to the advisor.
 
@@ -422,7 +434,7 @@ class AdvisorChatService:
             with keys ``prediction``, ``activity``, ``guidelines``) or a
             *legacy* flat prediction context (from ``build_context()``).
 
-        ``on_llm_call`` receives one record per LLM attempt (success or not).
+        ``on_call`` receives one record per LLM attempt (success or not).
 
         Returns: (content, cited_evidence, tokens_used, model_name)
         """
@@ -432,8 +444,8 @@ class AdvisorChatService:
         provisional = PROVISIONAL_PREFIX if status == PREDICTION_MANUAL_REVIEW else ""
 
         def record(call_status: str, model: Any, response: Any = None) -> None:
-            if on_llm_call is not None:
-                on_llm_call(_llm_call_record(call_status, model, started_at, response))
+            if on_call is not None:
+                on_call(_llm_call_record(call_status, model, started_at, response))
 
         intent = classify_message_intent(user_message)
         directive = INTENT_DIRECTIVES.get(intent, INTENT_DIRECTIVES["general_analysis"])
@@ -673,9 +685,10 @@ class AdvisorChatService:
         session_id: int,
         history: list[ChatMessageRecord],
         context: dict[str, Any],
+        on_call: Callable[[LLMCallRecord], None] | None = None,
     ) -> AdvisorBriefDraft:
         """Synthesize the conversation into an official AdvisorBriefDraft."""
-        draft = self.finalize(session_id, history, context).draft
+        draft = self.finalize(session_id, history, context, on_call=on_call).draft
         assert draft is not None
         return draft
 
@@ -684,8 +697,12 @@ class AdvisorChatService:
         session_id: int,
         history: list[ChatMessageRecord],
         context: dict[str, Any],
+        on_call: Callable[[LLMCallRecord], None] | None = None,
     ) -> BriefGenerationResult:
-        """Synthesize the conversation, applying the brief failure controls."""
+        """Synthesize the conversation, applying the brief failure controls.
+
+        ``on_call`` receives one record per LLM attempt (success or not).
+        """
         briefs = AdvisorBriefService()
         raw_prediction = context.get("prediction", context)
         if raw_prediction.get("status") == PREDICTION_INSUFFICIENT_DATA:
@@ -794,6 +811,16 @@ class AdvisorChatService:
         result.prompt_tokens = call.prompt_tokens
         result.completion_tokens = call.completion_tokens
         result.llm_attempted = True
+        result.provenance = chat_provenance()
+        if result.draft is not None:
+            result.draft.generation_status = result.status
+        if on_call is not None:
+            call.status = (
+                "api_error" if failure
+                else "ok" if result.status == STATUS_GENERATED
+                else "validation_failed"
+            )
+            on_call(call)
         return briefs.mark_provisional(result, raw_prediction)
 
 def _parse_chat_reply(raw: str) -> tuple[bool, dict[str, Any] | None]:

@@ -23,6 +23,7 @@ from learnguard_backend.api.app import create_app
 from learnguard_backend.db.entities import (
     AuditLog,
     Base,
+    Brief,
     Decision,
     LLMCall,
     MLPrediction,
@@ -33,6 +34,7 @@ from learnguard_backend.services.briefs import (
     STATUS_GENERATED,
     AdvisorBriefService,
 )
+from learnguard_backend.services.chat import AdvisorChatService
 from learnguard_backend.services.guardrails import detect_prompt_injection
 from learnguard_backend.services.llm import (
     LiteLLMClient,
@@ -536,7 +538,9 @@ class DecisionFeedbackTests(ApiTestCase):
         new = self.client.post(url, json={"decision": "rejected", "feedback": f" {note} "})
         self.assertEqual(new.json()["feedback"], note)
         self.assertEqual([d.feedback for d in self.rows(Decision)], [None, note])
-        too_long = self.client.post(url, json={"decision": "rejected", "feedback": "a" * 2001})
+        longest = self.client.post(url, json={"decision": "rejected", "feedback": "a" * 4000})
+        self.assertEqual(longest.status_code, 200)
+        too_long = self.client.post(url, json={"decision": "rejected", "feedback": "a" * 4001})
         self.assertEqual(too_long.status_code, 422)
 
 
@@ -585,6 +589,84 @@ class MetricsTests(ApiTestCase):
             self.assertEqual(response.status_code, 404, header)
         app = create_app(BackendSettings(jwt_secret="s" * 32))
         self.assertEqual(TestClient(app).get("/metrics").status_code, 200)
+
+
+class MergedWorkflowTests(ApiTestCase):
+    """Advisor workflow and telemetry routes combined with the failure controls."""
+
+    def latest(self, status: str = "scored") -> dict:
+        response = self.client.get(f"/predictions/GGG/2014B/{KEYS[status]}/brief")
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_latest_brief_reports_provisional_and_review_status(self) -> None:
+        brief = self.generate("manual_review")
+        self.assertEqual(brief["review_status"], "awaiting_review")
+        self.client.post(f"/briefs/{brief['brief_id']}/decision", json={"decision": "rejected"})
+        latest = self.latest("manual_review")
+        self.assertTrue(latest["provisional"])
+        self.assertEqual(latest["review_status"], "rejected")
+
+    def test_finalize_logs_one_call_and_stores_provenance(self) -> None:
+        brief_id = self.finalize(self.chat_session()).json()["brief_id"]
+        [call] = self.rows(LLMCall)
+        self.assertEqual((call.status, call.brief_id), ("ok", brief_id))
+        [brief] = self.rows(Brief)
+        self.assertEqual(len(brief.content["provenance"]["prompt_sha256"]), 64)
+        self.assertIn('learnguard_llm_calls_total{operation="finalize",status="ok"} 1', self.metrics())
+
+    def test_empty_chat_reply_logs_one_failed_call(self) -> None:
+        self.fake.content = "  "
+        response = self.say(self.chat_session("manual_review"))
+        self.assertIn("không hợp lệ", response.json()["content"])
+        self.assertTrue(response.json()["content"].startswith("[TẠM THỜI]"))
+        self.assertEqual([c.status for c in self.rows(LLMCall)], ["validation_failed"])
+        self.assertIn('learnguard_llm_calls_total{operation="chat",status="validation_failed"} 1', self.metrics())
+
+    def test_missing_guidelines_fall_back_without_llm_call(self) -> None:
+        with patch(
+            "learnguard_backend.services.briefs.brief_prompt", side_effect=OSError("gone")
+        ):
+            body = self.generate("manual_review")
+        self.assertEqual(body["status"], STATUS_FALLBACK_REVIEW)
+        self.assertTrue(body["provisional"])
+        self.assertTrue(any("advisor_guidelines_unavailable" in x for x in body["limitations"]))
+        self.assertEqual((self.fake.calls, self.rows(LLMCall)), (0, []))
+
+
+class FinalizeTelemetryTests(unittest.TestCase):
+    def test_finalize_to_brief_reports_call_status_and_draft_status(self) -> None:
+        cases = (
+            (_brief_json([FEATURE]), None, "ok", STATUS_GENERATED),
+            ("not json", None, "validation_failed", STATUS_FALLBACK_REVIEW),
+            (_brief_json(["ghost"]), None, "validation_failed", STATUS_FALLBACK_REVIEW),
+            ("", TimeoutError("slow"), "api_error", STATUS_FALLBACK_REVIEW),
+        )
+        for content, error, call_status, draft_status in cases:
+            with self.subTest(content=content[:40], error=error):
+                fake = FakeLLM()
+                fake.content, fake.error = content, error
+                calls: list = []
+                draft = AdvisorChatService(llm=fake).finalize_to_brief(
+                    1, [], _context(), on_call=calls.append
+                )
+                self.assertEqual([c.status for c in calls], [call_status])
+                self.assertEqual(draft.generation_status, draft_status)
+
+
+class MergedAuthorizationTests(unittest.TestCase):
+    def test_advisor_routes_need_a_token_and_metrics_does_not(self) -> None:
+        client = TestClient(create_app(BackendSettings(jwt_secret="s" * 32)))
+        for method, path in (
+            ("GET", f"/predictions/GGG/2014B/{KEYS['scored']}/brief"),
+            ("POST", "/briefs/1/decision"),
+            ("POST", "/briefs/chat/sessions/1/messages"),
+            ("POST", "/briefs/chat/sessions/1/finalize-brief"),
+        ):
+            response = client.request(method, path, json={})
+            self.assertEqual(response.status_code, 401, path)
+            self.assertEqual(response.json()["detail"]["code"], "AUTH_REQUIRED")
+        self.assertEqual(client.get("/metrics").status_code, 200)
 
 
 def _settings_from(env: dict[str, str]) -> BackendSettings:

@@ -131,13 +131,15 @@ def _subprocess_runner(config: dict[str, Any], run_id: str) -> int:
     if str(config.get("preprocessing_dir") or "").strip():
         cmd += ["--preprocessing-artifact-dir", str(config["preprocessing_dir"])]
     cmd += [
-        "--pg-dsn",
-        str(config.get("pg_dsn") or ""),
+        "--evaluations-dir",
+        str(Path(config["evaluations_dir"]).resolve()),
         "--judge-sample",
         str(config.get("judge_sample", 4)),
         "--run-id",
         run_id,
     ]
+    env = os.environ.copy()
+    env['LEARNGUARD_PG_DSN'] = str(config.get('pg_dsn') or '')
     try:
         proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
             cmd,
@@ -145,7 +147,7 @@ def _subprocess_runner(config: dict[str, Any], run_id: str) -> int:
             capture_output=True,
             text=True,
             timeout=SUBPROCESS_TIMEOUT_SECONDS,
-            env=os.environ.copy(),
+            env=env,
         )
     except subprocess.TimeoutExpired:
         with _STDERR_TAIL_LOCK:
@@ -168,14 +170,13 @@ def _execute(config: dict[str, Any], run_id: str, runner: Runner) -> None:
     """Thread body: run the runner and publish done/error state."""
     try:
         returncode = runner(run_id)
-        error = None if returncode == 0 else (
+        summary = _read_run_summary(config, run_id) if returncode in (0, 1, 2) else None
+        completed = returncode == 0 or summary is not None
+        error = None if completed else (
             _error_tail()
             or f"learnguard evaluate all exited with code {returncode}"
         )
-        summary = (
-            _read_run_summary(config, run_id) if returncode == 0 else None
-        )
-        status = "done" if returncode == 0 else "error"
+        status = "done" if completed else "error"
     except Exception as exc:  # noqa: BLE001 — the thread must never die silently
         status, error, summary = "error", str(exc)[-ERROR_TAIL_CHARS:], None
     with _STATE_LOCK:

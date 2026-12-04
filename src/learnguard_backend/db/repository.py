@@ -94,7 +94,7 @@ class MLPredictionRepository(Protocol):
         status: str | None = None,
         code_module: str | None = None,
         code_presentation: str | None = None,
-        threshold: float = 0.6,
+        threshold: float | None = None,
     ) -> PredictionStats: ...
 
 
@@ -224,7 +224,7 @@ class SQLMLPredictionRepository:
         status: str | None = None,
         code_module: str | None = None,
         code_presentation: str | None = None,
-        threshold: float = 0.6,
+        threshold: float | None = None,
     ) -> PredictionStats:
         """Aggregate counts for the dashboard stat cards (no pagination).
 
@@ -276,7 +276,7 @@ class SQLMLPredictionRepository:
             select(MLPrediction)
             .where(
                 MLPrediction.status == "scored",
-                MLPrediction.risk_score >= threshold,
+                MLPrediction.risk_score >= (MLPrediction.threshold if threshold is None else threshold),
                 *scope_filters,
             )
             .subquery()
@@ -457,6 +457,13 @@ class SQLBriefRepository:
     def get(self, brief_id: int) -> BriefRecord | None:
         with self._session_factory() as session:
             row = session.get(Brief, brief_id)
+            return self._to_record(row) if row is not None else None
+
+    def latest(self, code_module: str, code_presentation: str, student_key: str) -> BriefRecord | None:
+        with self._session_factory() as session:
+            row = session.scalar(select(Brief).where(Brief.code_module == code_module,
+                Brief.code_presentation == code_presentation, Brief.student_key == student_key)
+                .order_by(Brief.version.desc(), Brief.brief_id.desc()).limit(1))
             return self._to_record(row) if row is not None else None
 
     def get_active(
@@ -815,6 +822,12 @@ class SQLChatRepository:
                 session.refresh(row)
                 return self._to_message_record(row)
 
+    def recent_messages(self, session_id: int, limit: int = 20) -> list[ChatMessageRecord]:
+        with self._session_factory() as session:
+            rows = session.scalars(select(ChatMessage).where(ChatMessage.session_id == session_id)
+                .order_by(ChatMessage.created_at.desc(), ChatMessage.message_id.desc()).limit(limit)).all()
+            return [self._to_message_record(row) for row in reversed(rows)]
+
     def list_messages(
         self, session_id: int, limit: int = 100, offset: int = 0
     ) -> list[ChatMessageRecord]:
@@ -822,7 +835,7 @@ class SQLChatRepository:
             rows = session.execute(
                 select(ChatMessage)
                 .where(ChatMessage.session_id == session_id)
-                .order_by(ChatMessage.created_at.asc())
+                .order_by(ChatMessage.created_at.asc(), ChatMessage.message_id.asc())
                 .limit(limit)
                 .offset(offset)
             ).scalars()

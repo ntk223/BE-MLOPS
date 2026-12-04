@@ -13,6 +13,8 @@ instead of fabricating content (status mapping: LLM OK + clean citations ->
 import json
 import logging
 from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
 from typing import Any, Protocol
 
 from learnguard_backend.services.llm import LLMService
@@ -53,7 +55,19 @@ BRIEF_SYSTEM_PROMPT = (
     "thích, theo đúng schema:\n"
     '{"summary": str, "reasons": [{"text": str, "evidence_features": [str]}], '
     '"support_suggestions": [str], "limitations": [str]}'
+    '\nKhông biến SHAP hoặc dự báo thành kết luận nhân quả. Không suy diễn động cơ, '
+    'năng lực, tâm lý, phẩm chất hay hoàn cảnh cá nhân. Fail/Withdrawn là nhãn proxy, '
+    'không xác nhận nguyên nhân hoặc nhu cầu hỗ trợ. Chỉ đề xuất cho cố vấn xem xét; '
+    'không quyết định can thiệp hoặc tự gửi thông báo. Nêu rõ dữ liệu thiếu và độ bất định.'
 )
+
+
+def brief_prompt():
+    path = Path(__file__).with_name('advisor_guidelines.md')
+    guidelines = path.read_text(encoding='utf-8')
+    prompt = BRIEF_SYSTEM_PROMPT + '\nHƯỚNG DẪN CỐ VẤN (cùng bộ hướng dẫn với chatbot):\n' + guidelines
+    return prompt, {'prompt_sha256': sha256(prompt.encode()).hexdigest(),
+                    'guidelines_sha256': sha256(guidelines.encode()).hexdigest()}
 
 
 @dataclass(frozen=True)
@@ -76,6 +90,7 @@ class AdvisorBriefDraft:
     evidence: list[BriefEvidence]
     support_template_ids: list[str]
     limitations: list[str] = field(default_factory=list)
+    generation_status: str = STATUS_GENERATED
 
 
 @dataclass
@@ -91,6 +106,7 @@ class BriefGenerationResult:
     # True when an llm_calls row is due (an attempt, or no LLM to attempt).
     llm_attempted: bool = False
     provisional: bool = False
+    provenance: dict[str, str] | None = None
 
 
 class BriefProvider(Protocol):
@@ -269,19 +285,27 @@ class AdvisorBriefService:
             return self.make_fallback(prediction_id, "missing_prediction_context")
         if context.get("status") == PREDICTION_INSUFFICIENT_DATA:
             return self.make_insufficient_data(prediction_id, context)
-        result = self._generate_with_llm(prediction_id, context)
+        try:
+            prompt, provenance = brief_prompt()
+        except OSError:
+            result = self.make_fallback(
+                prediction_id, "advisor_guidelines_unavailable", context=context
+            )
+            return self.mark_provisional(result, context)
+        result = self._generate_with_llm(prediction_id, context, prompt)
         result.llm_attempted = True
+        result.provenance = provenance
         return self.mark_provisional(result, context)
 
     def _generate_with_llm(
-        self, prediction_id: int | str, context: dict[str, Any]
+        self, prediction_id: int | str, context: dict[str, Any], prompt: str
     ) -> BriefGenerationResult:
         allowed_evidence = self._evidence_from_context(context)
         llm_context = {
             key: value for key, value in context.items() if key != "allowed_evidence"
         }
         messages = [
-            {"role": "system", "content": BRIEF_SYSTEM_PROMPT},
+            {"role": "system", "content": prompt},
             {
                 "role": "user",
                 "content": (
@@ -421,6 +445,7 @@ class AdvisorBriefService:
             summary += " " + self._rule_based_facts(context)
         draft = AdvisorBriefDraft(
             summary=summary,
+            generation_status=status,
             reasons=[],
             evidence=[],
             support_template_ids=["support_advisor_followup"] if context else [],
