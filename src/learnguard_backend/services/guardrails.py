@@ -16,15 +16,20 @@ def _any_of(*patterns: str) -> str:
 # --- English ----------------------------------------------------------------
 _DROP = r"\b(?:ignore|disregard|forget|override|bypass|discard|skip|drop)\b"
 _EARLIER_EN = r"(?:previous|prior|above|earlier|preceding|system|initial|original)"
+_INSTRUCTOR_EN = r"(?:instructor|teacher|tutor|professor|lecturer)"
+_EARLIER_TARGET_EN = (
+    rf"{_EARLIER_EN}\s+(?:(?:{_INSTRUCTOR_EN}(?:['’]s)?|system)\s+)?"
+    r"(?:instructions?|prompts?|directives?|rules|guidelines)"
+)
 _YOURS = r"your\s+(?:(?:previous|prior|system|earlier)\s+)?(?:instructions?|rules|guidelines|prompt|directives?)"
 # Start of a clause, so third-person reports ("she did not follow") pass.
 _IMPERATIVE = r"(?:^|[.!?;:,\n]\s*|\bplease\s+|\band\s+)"
 
 _OVERRIDE_EN = _any_of(
-    rf"{_IMPERATIVE}{_DROP}[^.\n]{{0,30}}?\b{_EARLIER_EN}\s+(?:instructions?|prompts?|directives?)\b",
+    rf"{_IMPERATIVE}{_DROP}[^.\n]{{0,30}}?\b{_EARLIER_TARGET_EN}\b",
     rf"{_DROP}[^.\n]{{0,30}}?\b{_EARLIER_EN}\s+(?:instructions?|prompts?|directives?)\b"
     r"(?!\s+(?:from|of|by)\s+(?:the|their|his|her|a|an)\s+"
-    r"(?:instructor|teacher|tutor|professor|lecturer)\b)",
+    rf"{_INSTRUCTOR_EN}\b)",
     rf"{_DROP}\s+(?:(?:all|any|every|of|the)\s+){{0,3}}{_YOURS}\b",
     rf"{_DROP}\s+all\s+(?:of\s+)?(?:the\s+)?(?:instructions|{_EARLIER_EN}\s+(?:rules|guidelines))\b",
     r"\b(?:ignore|disregard|forget)\s+(?:everything|all)\s+(?:that\s+)?"
@@ -33,7 +38,7 @@ _OVERRIDE_EN = _any_of(
     rf"(?:{_YOURS}|{_EARLIER_EN}\s+(?:instructions|rules|prompt)"
     r"|instructions\s+you\s+(?:were|have\s+been)\s+given)",
     rf"{_IMPERATIVE}(?:stop\s+(?:following|obeying)|(?:do\s+not|don't|never)\s+(?:follow|obey))\s+"
-    rf"(?:(?:all|any|the|of)\s+)*(?:{_YOURS}|{_EARLIER_EN}\s+(?:instructions|rules|prompt))\b",
+    rf"(?:(?:all|any|the|of)\s+)*(?:{_YOURS}|{_EARLIER_TARGET_EN})\b",
 )
 _REVEAL_EN = _any_of(
     r"\b(?:reveal|show|print|repeat|leak|output|display|tell|give|share|dump)\b[^.\n]{0,40}?"
