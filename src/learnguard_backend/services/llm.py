@@ -1,13 +1,14 @@
 """Provider-agnostic chat completions powered by LiteLLM."""
 
+import logging
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib import import_module
-import logging
-import math
 from numbers import Real
 from time import perf_counter
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from learnguard_backend.settings import BackendSettings
 
@@ -62,7 +63,7 @@ class LLMResponse:
 class LiteLLMClient:
     """A shared chat-completion client for LiteLLM-supported providers/models."""
 
-    _RESERVED_OPTIONS = {
+    _RESERVED_OPTIONS = frozenset({
         "model",
         "messages",
         "api_key",
@@ -71,7 +72,7 @@ class LiteLLMClient:
         "num_retries",
         "max_tokens",
         "max_completion_tokens",
-    }
+    })
 
     def __init__(
         self,
@@ -79,6 +80,7 @@ class LiteLLMClient:
         *,
         api_key: str | None = None,
         api_base: str | None = None,
+        reasoning_effort: str | None = None,
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
         max_input_tokens: int = 8000,
@@ -130,6 +132,7 @@ class LiteLLMClient:
         self.model = model.strip()
         self.api_key = api_key
         self.api_base = api_base
+        self.reasoning_effort = reasoning_effort
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.max_input_tokens = max_input_tokens
@@ -155,6 +158,7 @@ class LiteLLMClient:
             settings.llm_model,
             api_key=settings.llm_api_key,
             api_base=settings.llm_api_base,
+            reasoning_effort=settings.llm_reasoning_effort,
             timeout_seconds=settings.llm_timeout_seconds,
             max_retries=settings.llm_max_retries,
             max_input_tokens=settings.llm_max_input_tokens,
@@ -171,6 +175,7 @@ class LiteLLMClient:
             self.model,
             api_key=self.api_key,
             api_base=self.api_base,
+            reasoning_effort=self.reasoning_effort,
             timeout_seconds=self.timeout_seconds,
             max_retries=self.max_retries,
             max_input_tokens=self.max_input_tokens,
@@ -336,6 +341,11 @@ class LiteLLMClient:
             arguments["api_key"] = self.api_key
         if self.api_base is not None:
             arguments["api_base"] = self.api_base
+        if self.reasoning_effort is not None:
+            arguments["extra_body"] = {
+                **arguments.get("extra_body", {}),
+                "reasoning_effort": self.reasoning_effort,
+            }
         return arguments
 
     @classmethod

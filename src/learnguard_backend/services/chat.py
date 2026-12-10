@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
-from hashlib import sha256
-from pathlib import Path
 import re
 from collections.abc import Callable
+from hashlib import sha256
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
@@ -46,7 +46,7 @@ from learnguard_backend.services.chat_context import (
     prune_context_for_intent,
     resolve_feature_semantics,
 )
-from learnguard_backend.services.llm import LLMService, LiteLLMClient
+from learnguard_backend.services.llm import LiteLLMClient, LLMService
 
 logger = logging.getLogger("learnguard_backend.chat")
 
@@ -223,20 +223,13 @@ def classify_message_intent(user_message: str) -> str:
             break
 
     if not is_casual and len(text) <= 30 and (
-        text.startswith("chào")
-        or text.startswith("xin chào")
-        or text.startswith("hi")
-        or text.startswith("hello")
-        or text.startswith("cảm ơn")
-        or text.startswith("thanks")
-        or text.startswith("tạm biệt")
+        text.startswith(("chào", "xin chào", "hi", "hello", "cảm ơn", "thanks", "tạm biệt"))
     ):
         is_casual = True
 
-    if is_casual:
-        # If casual text also has any data/student keywords, fall through to analysis
-        if not any(k in text for k in ANALYSIS_KEYWORDS):
-            return "casual"
+    # If casual text also has any data/student keywords, fall through to analysis
+    if is_casual and not any(k in text for k in ANALYSIS_KEYWORDS):
+        return "casual"
 
     # 5. Fallback for other student inquiries
     return "general_analysis"
@@ -378,6 +371,34 @@ def chat_provenance() -> dict[str, str]:
         guidelines = b''
     return {'prompt_sha256': sha256(template.encode()).hexdigest(),
             'guidelines_sha256': sha256(guidelines).hexdigest()}
+
+
+def _fit_chat_messages(messages: list[dict[str, str]], client: LiteLLMClient) -> None:
+    """Trim optional context using the same model tokenizer as request validation."""
+    from importlib import import_module
+
+    counter = import_module("litellm").token_counter
+
+    def fits() -> bool:
+        return all(
+            counter(model=c.model, messages=messages) <= c.max_input_tokens
+            for c in (client, client.fallback_client) if c is not None
+        )
+
+    while len(messages) > 2 and not fits():
+        messages.pop(1)
+    # Remove optional handbook and activity sections before prediction evidence.
+    for heading in ("\n\n━━━ HƯỚNG DẪN CỐ VẤN ━━━", "\n\n━━━ HÀNH VI HỌC TẬP"):
+        if fits():
+            return
+        content = messages[0]["content"]
+        start = content.find(heading)
+        if start >= 0:
+            end = content.find("\n\n━━━", start + len(heading))
+            messages[0]["content"] = content[:start] + (content[end:] if end >= 0 else "")
+
+    # Do not truncate guardrails, the question, or prediction data. The normal
+    # validator fails closed if these mandatory parts alone exceed the limit.
 
 
 class AdvisorChatService:
@@ -529,6 +550,9 @@ class AdvisorChatService:
                 getattr(active_llm, "model_name", "unknown"),
                 max_tokens_budget,
             )
+            client = getattr(active_llm, "_client", active_llm)
+            if isinstance(client, LiteLLMClient):
+                _fit_chat_messages(messages, client)
             response = active_llm.complete(
                 messages,
                 temperature=1.0,
@@ -552,11 +576,7 @@ class AdvisorChatService:
                 session_id,
                 type(exc).__name__,
             )
-            reply_text = (
-                f"Trợ lý tạm thời không thể kết nối tới mô hình AI ({type(exc).__name__}). "
-                "Tuy nhiên, bạn có thể xem trực tiếp các chỉ số đặc trưng (SHAP signals) "
-                "và biểu đồ hoạt động tuần 1-4 trên thẻ hồ sơ sinh viên."
-            )
+            reply_text = "Trợ lý tạm thời không thể kết nối tới mô hình AI. Vui lòng thử lại sau."
             record("api_error", getattr(active_llm, "model_name", "unconfigured"))
             return provisional + reply_text, [], 0, "fallback"
 
@@ -678,7 +698,7 @@ class AdvisorChatService:
                         )
 
         record(call_status, model_name, response)
-        return provisional + reply_text, cited_evidence, total_tokens, model_name
+        return provisional + reply_text, cited_evidence, total_tokens, model_name  # type: ignore[return-value]
 
     def finalize_to_brief(
         self,
