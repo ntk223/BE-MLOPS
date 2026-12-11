@@ -339,6 +339,10 @@ def build_student_activity(
 
     return {
         "cutoff_day": cutoff,
+        "daily": [
+            {"day": day, "clicks": clicks_by_day.get(day, 0)}
+            for day in range(_PRE_START_MIN_DAY, cutoff + 1)
+        ],
         "weeks": weeks,
         "submissions": submission_rows,
         "activity_breakdown": breakdown,

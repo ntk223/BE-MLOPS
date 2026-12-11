@@ -23,6 +23,7 @@ from learnguard_backend import __version__
 
 logger = logging.getLogger("learnguard_backend.api")
 from learnguard_backend.api import eval_runner
+from learnguard_backend.api.support_routes import register_support_routes
 from learnguard_backend.api.auth import (
     AuthenticationMiddleware,
     AuthenticationService,
@@ -69,6 +70,8 @@ from learnguard_backend.services.briefs import (
     build_context,
 )
 from learnguard_backend.services.rescoring import RescoringService
+from learnguard_backend.services.class_statistics import ClassNotFound, build_class_statistics
+from learnguard_backend.services.admin_statistics import build_admin_statistics
 from learnguard_backend.services.chat import AdvisorChatService, chat_provenance
 from learnguard_backend.services.chat_context import (
     build_chat_context,
@@ -81,6 +84,7 @@ from learnguard_backend.services.student_activity import (
     build_student_activity,
     resolve_student_id,
 )
+from learnguard_backend.services.demo_control import (DemoChange, DemoControl, DemoLLMResolver, DemoOutageMiddleware, require_local)
 from learnguard_backend.settings import BackendSettings
 
 Actor = Annotated[Principal, Depends(request_principal)]
@@ -165,6 +169,11 @@ class PredictionPageOut(BaseModel):
     offset: int
 
 
+class ActivityDayOut(BaseModel):
+    day: int
+    clicks: int
+
+
 class ActivityWeekOut(BaseModel):
     label: str
     from_day: int
@@ -191,9 +200,86 @@ class PredictionActivityOut(BaseModel):
     # Raw OULAD behaviour stats for one student up to the day-27 cutoff
     # (matches ml-data CUTOFF_DAY) — rendered by the Student Profile cards.
     cutoff_day: int
+    daily: list[ActivityDayOut] = Field(default_factory=list)
     weeks: list[ActivityWeekOut] = Field(default_factory=list)
     submissions: list[ActivitySubmissionOut] = Field(default_factory=list)
     activity_breakdown: list[ActivityCategoryOut] = Field(default_factory=list)
+
+
+class AdminLLMStatisticsOut(BaseModel):
+    total_calls: int
+    successful_calls: int
+    validation_failed_calls: int
+    api_error_calls: int
+    success_rate: float | None
+    average_success_latency_ms: float | None
+
+
+class AdminBriefStatisticsOut(BaseModel):
+    total: int
+    accepted: int
+    rejected: int
+    awaiting_review: int
+    reviewed: int
+    with_llm_calls: int
+    acceptance_rate: float | None
+    llm_call_rate: float | None
+
+
+class AdminDailyLLMPointOut(BaseModel):
+    date: str
+    total_calls: int
+    successful_calls: int
+    validation_failed_calls: int
+    api_error_calls: int
+
+
+class AdminDailyLLMOut(BaseModel):
+    days: int
+    timezone: str
+    start_date: str
+    end_date: str
+    items: list[AdminDailyLLMPointOut]
+
+
+class AdminStatisticsOut(BaseModel):
+    scope: str
+    generated_at: datetime
+    llm: AdminLLMStatisticsOut
+    briefs: AdminBriefStatisticsOut
+    llm_daily: AdminDailyLLMOut
+
+
+class ClassMetricOut(BaseModel):
+    mean: float | None
+    sample_size: int
+    missing_count: int
+
+
+class ClassMetricsOut(BaseModel):
+    total_clicks: ClassMetricOut
+    active_days: ClassMetricOut
+    average_score: ClassMetricOut
+    submitted_assignments: ClassMetricOut
+    clicks_weeks_1_2: ClassMetricOut
+    clicks_weeks_3_4: ClassMetricOut
+    days_since_last_activity: ClassMetricOut
+
+
+class ClassDayOut(BaseModel):
+    day: int
+    mean_clicks: float
+
+
+class ClassStatisticsOut(BaseModel):
+    code_module: str
+    code_presentation: str
+    cutoff_day: int
+    student_count: int
+    source: str
+    includes_current_student: bool
+    metrics: ClassMetricsOut
+    daily: list[ClassDayOut]
 
 
 class PredictionStatsOut(BaseModel):
@@ -549,6 +635,9 @@ def create_app(
     if settings is None:
         settings = BackendSettings.from_environment()
     validate_auth_settings(settings)
+    if settings.demo_control_enabled and settings.app_env not in {"development", "local", "test"}:
+        raise ValueError("DEMO_CONTROL_ENABLED is allowed only in development/local/test.")
+    demo_control = DemoControl() if settings.demo_control_enabled else None
 
     logging.basicConfig(
         level=logging.INFO,
@@ -577,7 +666,7 @@ def create_app(
     ):
         metrics.increment("learnguard_prompt_injection_refusals_total", field_name, amount=0)
 
-    if settings.active_llm_fault_mode:
+    if settings.active_llm_fault_mode and demo_control is None:
         llm_service = FaultInjectingLLM(settings.active_llm_fault_mode)
         logger.warning(
             "LLM FAULT INJECTION IS ON (mode=%s): no real LLM is called.",
@@ -588,8 +677,31 @@ def create_app(
     if settings.database_url:
         _session_factory = get_session_factory(settings)
 
+    register_support_routes(app, _session_factory)
     auth = AuthenticationService(settings, _session_factory)
     app.add_middleware(AuthenticationMiddleware, auth=auth)
+    if demo_control is not None:
+        app.add_middleware(DemoOutageMiddleware, control=demo_control)
+
+        def demo_actor(request: Request, actor: Actor) -> None:
+            require_local(request)
+            if actor.role != "admin":
+                raise HTTPException(403, "admin_required")
+
+        @app.get("/demo-control", dependencies=[Depends(demo_actor)], include_in_schema=False)
+        def demo_status() -> dict[str, Any]:
+            return demo_control.snapshot()
+
+        @app.post("/demo-control", dependencies=[Depends(demo_actor)], include_in_schema=False)
+        def demo_change(body: DemoChange) -> dict[str, Any]:
+            result = demo_control.change(body)
+            logger.warning("Local demo state changed: llm=%s api_outage=%s", result["llm_mode"], result["api_outage"])
+            return result
+
+        @app.post("/demo-control/reset", dependencies=[Depends(demo_actor)], include_in_schema=False)
+        def demo_reset() -> dict[str, Any]:
+            logger.warning("Local demo faults reset")
+            return demo_control.reset()
 
     # The advisor SPA (frontend repo, default Vite origin) calls this API
     # cross-origin. Origins are configurable; "*" is deliberately not used.
@@ -678,9 +790,11 @@ def create_app(
         llm_service is not None
         or bool(settings.llm_api_key or settings.llm_fallback_model)
     )
-    brief_service = AdvisorBriefService(llm=llm_service)
+    demo_resolver = DemoLLMResolver(demo_control, llm_service, llm_configured) if demo_control else None
+    brief_service = AdvisorBriefService(llm=llm_service, llm_resolver=demo_resolver)
     chat_service = AdvisorChatService(
         llm=llm_service if llm_configured else UnconfiguredLLM(),
+        llm_resolver=demo_resolver,
         max_history_pairs=settings.chat_history_window_pairs,
         max_input_tokens=settings.llm_max_input_tokens,
     )
@@ -735,6 +849,15 @@ def create_app(
             )
             metrics.increment("learnguard_prompt_injection_refusals_total", field_name)
             raise HTTPException(status_code=400, detail=INJECTION_REFUSAL)
+
+    @app.get('/admin/statistics', response_model=AdminStatisticsOut, tags=['admin'],
+             summary='All-time LLM and brief review statistics for administrators')
+    def admin_statistics(actor: Actor, days: Annotated[int, Query(ge=1, le=30)] = 7):
+        if actor.role != 'admin':
+            raise HTTPException(status_code=403, detail='admin_required')
+        if _session_factory is None:
+            raise HTTPException(status_code=503, detail='database_not_configured')
+        return AdminStatisticsOut(**build_admin_statistics(_session_factory, days))
 
     @app.get("/metrics", include_in_schema=False)
     def prometheus_metrics(request: Request) -> PlainTextResponse:
@@ -1009,6 +1132,23 @@ def create_app(
             result.prediction_stale = True
         return result
 
+    @app.get('/predictions/{code_module}/{code_presentation}/class-statistics',
+             response_model=ClassStatisticsOut, tags=['advisor'],
+             summary='Point-in-time learning averages for the entire active class')
+    def class_statistics(code_module: str, code_presentation: str, actor: Actor,
+                         cutoff_day: Annotated[int, Query(ge=0, le=27)] = 27):
+        try:
+            result = build_class_statistics(_oulad_data_dir(), code_module, code_presentation, cutoff_day)
+        except ClassNotFound as exc:
+            raise HTTPException(status_code=404, detail='class_not_found') from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail='class_statistics_data_unavailable') from exc
+        _repositories()[1].append(_audit_event(
+            actor, action='class_statistics', entity_id=f'{code_module}/{code_presentation}',
+            payload={'cutoff_day': cutoff_day, 'student_count': result['student_count']},
+        ))
+        return ClassStatisticsOut(**result)
+
     # Declared BEFORE /predictions/{code_module}/... so the literal
     # "stats" segment is never captured by a path parameter.
     @app.get('/predictions/{code_module}/{code_presentation}/{student_key}/brief', response_model=BriefOut | None, tags=['advisor'])
@@ -1221,7 +1361,7 @@ def create_app(
             f"{record.code_module}/{record.code_presentation}/{record.student_key}"
         )
         # Minimal PII-free context only (hashed student_key, aggregates).
-        if llm_configured:
+        if llm_configured or (demo_control is not None and demo_control.snapshot()["llm_mode"] != "off"):
             result = brief_service.generate(prediction_ref, build_context(record))
         else:
             result = brief_service.make_not_configured(
