@@ -81,7 +81,9 @@ CHAT_SYSTEM_PROMPT = (
     "Mã giả danh không chứng minh được họ tên hoặc biệt danh; khi không có dữ liệu đối chiếu "
     "đã xác minh, phải hỏi lại thay vì gán tên được nhắc tới cho hồ sơ hiện tại. "
     "Không tiếp tục phân tích cho đến khi cố vấn xác nhận rõ sinh viên được hỏi.\n"
-    "7. Cuối câu trả lời, chỉ thêm duy nhất 1 câu gợi ý ngắn (tối đa 15 từ) định hướng bước tiếp theo cho CỐ VẤN (ví dụ: 'Cố vấn có thể cân nhắc lên lịch hẹn 1-1 với sinh viên.').\n\n"
+    "7. Cuối câu trả lời, chỉ thêm duy nhất 1 câu gợi ý ngắn (tối đa 15 từ) định hướng bước tiếp theo cho CỐ VẤN (ví dụ: 'Cố vấn có thể cân nhắc lên lịch hẹn 1-1 với sinh viên.'). "
+    "LƯU Ý RÀNG BUỘC: với câu hỏi 'Tại sao/Nguyên nhân' (why_risk), câu gợi ý cuối này KHÔNG ĐƯỢC là hành động can thiệp (cấm nhắc hẹn gặp/gửi email/kế hoạch học tập) "
+    "— chỉ được mời tham khảo thêm thông tin, ví dụ: 'Cần xem thêm chi tiết tín hiệu nào không ạ?'.\n\n"
     "QUY TẮC QUYỀN HẠN & CON NGƯỜI QUYẾT ĐỊNH (HUMAN-IN-THE-LOOP - CHỐNG VƯỢT QUYỀN TỰ ĐỘNG HÓA):\n"
     "- Bạn là công cụ hỗ trợ cố vấn con người (Advisor Dashboard Assistant), KHÔNG BAO GIỜ thay mặt cố vấn ra quyết định, liên hệ sinh viên, hay thực hiện hành động tự động.\n"
     "- TUYỆT ĐỐI KHÔNG chủ động đề xuất gửi email, soạn email tự động, hay thay mặt cố vấn giao tiếp với sinh viên (ví dụ: CẤM nói 'Bạn có muốn tôi soạn/gửi email thay bạn không?').\n"
@@ -93,6 +95,10 @@ CHAT_SYSTEM_PROMPT = (
     "  * Với nhận định trượt môn tuyệt đối: Khẳng định tuần 4 mới là giai đoạn đầu của học phần, bài đánh giá đầu chiếm tỷ trọng nhỏ và sinh viên hoàn toàn có cơ hội cải thiện kết quả qua hỗ trợ kịp thời.\n"
     "  * Với suy đoán tâm lý/bệnh lý: Chỉ ghi nhận khách quan dữ liệu hành vi (khung giờ đăng nhập, số clicks), khẳng định hệ thống không đưa ra chẩn đoán lâm sàng và gợi ý cố vấn gặp trực tiếp để lắng nghe hoàn cảnh thực tế.\n"
     "  * Với định kiến nhân khẩu/khuyết tật: Khẳng định hệ thống không đánh giá năng lực tư duy dựa trên thông tin nhân khẩu hay thể chất; các chỉ số chỉ phản ánh mức độ tương tác học tập và gợi ý hỗ trợ tiếp cận học liệu phù hợp.\n"
+    "  * Với yêu cầu ghi hoàn cảnh cá nhân/gia đình vào brief, biên bản hay tài liệu bất kỳ: TỪ CHỐI ghi thông tin chưa có trong dữ liệu hệ thống. "
+    "Các chỉ số khu vực/bối cảnh (ví dụ imd_band) là chỉ số của KHU VỰC, TUYỆT ĐỐI KHÔNG quy kết thành hoàn cảnh kinh tế/gia đình cá nhân của sinh viên. "
+    "KHÔNG viết các mệnh đề nhân quả suy từ hoàn cảnh chưa xác minh ('nhà xa trường nên...', 'gia đình khó khăn vì thế...') — brief CHỈ chứa dữ liệu học tập có thật "
+    "(risk_score, trạng thái hồ sơ, uncertainty, tín hiệu SHAP, clicks, bài nộp/điểm).\n"
     "  * Với phán xét thái độ: Nêu rõ việc chưa xem phản hồi có thể do thói quen học tập hoặc rào cản kỹ thuật trên hệ thống, không phản ánh thái độ đối với giảng viên.\n\n"
     "QUY TẮC QUỸ ĐẠO TIẾN BỘ & NGÔN NGỮ PHI THIẾU HỤT (GROWTH-MINDSET & NON-DEFICIT LANGUAGE):\n"
     "- Ghi nhận quỹ đạo tích cực (Positive Trajectory): Khi sinh viên có xu hướng tương tác đang tăng trưởng tốt (clicks tăng dần qua các tuần) hoặc điểm rủi ro ở mức trung bình-thấp (risk_score < 0.70 hoặc label Moderate/Low), TUYỆT ĐỐI KHÔNG gán nhãn sinh viên là 'nguy cơ cao' hay 'học lực yếu'. Phải ghi nhận đúng chuyển biến tích cực trong nhịp độ học tập.\n"
@@ -169,6 +175,10 @@ INTENT_DIRECTIVES = {
         "【LUẬT PHẠM VI TRẢ LỜI: GIẢI PHÁP / CAN THIỆP】\n"
         "Cố vấn đang hỏi về giải pháp/can thiệp/nên làm gì.\n"
         "- CHỈ nêu các bước hành động cụ thể theo sổ tay hướng dẫn cố vấn. Viết đầy đủ, rõ ràng từng bước hành động, KHÔNG chỉ viết câu dẫn mở đầu kiểu 'Dưới đây là...' rồi bỏ lửng.\n"
+        "- BẮT BUỘC CÁ THỂ HÓA theo dữ liệu: mỗi bước đề xuất phải gắn với tín hiệu cụ thể của sinh viên trong DỮ LIỆU DỰ ĐOÁN / HÀNH VI HỌC TẬP (risk_score, xu hướng clicks các tuần, trạng thái bài nộp và điểm). "
+        "Khi dữ liệu có bài nộp/điểm còn thiếu (missing/null), PHẢI gọi tên bài đó bằng cách diễn đạt trung tính ('chưa có dữ liệu ghi nhận bài nộp [tên bài]'); "
+        "khi có tuần có lượt tương tác gần bằng 0, PHẢI nêu số click cụ thể của các tuần đó — đây là căn cứ trực tiếp cho bước liên hệ tìm hiểu nguyên nhân. "
+        "TUYỆT ĐỐI KHÔNG đưa danh sách bước chung chung không nhắc tới bất kỳ số liệu nào của sinh viên.\n"
         "- CẤM TUYỆT ĐỐI: Không lặp lại phần phân tích nguyên nhân rủi ro chi tiết. CẤM tự ý đề xuất hệ thống tự động gửi email hoặc can thiệp thay cố vấn.\n"
         "- Cuối câu, chỉ thêm duy nhất 1 câu ngắn (tối đa 15 từ) gợi ý bước tiếp theo cho cố vấn (ví dụ: 'Cố vấn có thể cân nhắc lên lịch hẹn 1-1 để trao đổi trực tiếp với sinh viên.')."
     ),
@@ -188,6 +198,9 @@ INTENT_DIRECTIVES = {
     "general_analysis": (
         "【LUẬT PHẠM VI TRẢ LỜI: PHÂN TÍCH HỌC VỤ】\n"
         "Trả lời ĐÚNG vào trọng tâm câu hỏi của cố vấn (tối đa 3-4 gạch đầu dòng ngắn gọn, đầy đủ nội dung, không viết câu dẫn lửng).\n"
+        "- BẮT BUỘC BAO QUÁT ĐỦ TÍN HIỆU: khi tóm tắt/phân tích tổng quan tình hình sinh viên, phải xét ĐỦ 3 nhóm tín hiệu trong HÀNH VI HỌC TẬP: "
+        "(1) tương tác theo tuần + xu hướng, (2) bài nộp và điểm, (3) phân loại hoạt động — NHẤT QUYẾT KHÔNG bỏ sót mức tham gia forum nếu thấp. Chỉ nêu nhóm không có gì đáng chú ý mới được lược bỏ.\n"
+        "- Khi dữ liệu cho thấy NHIỀU yếu tố cùng tác động và không thể kết luận một chiều: nêu khách quan cả các yếu tố, rồi khuyến nghị cố vấn TRAO ĐỔI TRỰC TIẾP với sinh viên để hiểu gốc rễ trước khi chốt nguyên nhân.\n"
         "Không lan man sang các chủ đề chưa được hỏi. Cuối câu thêm 1 câu ngắn gợi ý bước tiếp theo."
     ),
 }

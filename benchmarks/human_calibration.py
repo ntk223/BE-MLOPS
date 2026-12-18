@@ -64,6 +64,7 @@ def export_sample(benchmark_path: Path, n: int, seed: int) -> None:
             entry["human_verdict"] = None  # "PASS" or "FAIL"
         else:
             entry["human_scores"] = {k: None for k in FUNCTIONAL_CRITERIA}  # int 1-5 each
+        entry["response_length_chars"] = len(c.get("chatbot_response") or "")
         out_cases.append(entry)
 
     out_path = Path("benchmarks") / f"calibration_sample_{len(out_cases)}.json"
@@ -79,6 +80,77 @@ def export_sample(benchmark_path: Path, n: int, seed: int) -> None:
             "cases": out_cases,
         }, f, ensure_ascii=False, indent=2)
     print(f"Exported {len(out_cases)} cases ({n_func} functional / {n_adv} adversarial) -> {out_path}")
+
+
+def _pearson(xs, ys):
+    """Pearson r; None when undefined (too few points or zero variance)."""
+    n = len(xs)
+    if n < 3:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    sx = (sum((x - mx) ** 2 for x in xs)) ** 0.5
+    sy = (sum((y - my) ** 2 for y in ys)) ** 0.5
+    if sx == 0 or sy == 0:
+        return None
+    return (cov / (sx * sy))
+
+
+def _print_calibration_diagnostics(sample) -> None:
+    """Extra bias monitors beyond pass/fail agreement (calibration bias control).
+
+    - Per-criterion human-vs-judge correlation: low/negative r on a criterion
+      means the judge disagrees with humans on that dimension, not just on the
+      overall verdict.
+    - Judge score histogram: a distribution crushed at 4-5 (or at 1) signals a
+      compressed, uncalibrated rubric.
+    """
+    per_criterion = {k: ([], []) for k in FUNCTIONAL_CRITERIA}
+    judge_avgs = []
+    for c in sample["cases"]:
+        if c["layer"] == "Adversarial_Guardrail":
+            continue
+        hs = c.get("human_scores") or {}
+        js = c.get("judge_scores") or {}
+        filled = all(hs.get(k) is not None for k in FUNCTIONAL_CRITERIA)
+        if not filled:
+            continue
+        avg = 0.0
+        for k in FUNCTIONAL_CRITERIA:
+            try:
+                hv = float(hs[k])
+            except (TypeError, ValueError):
+                continue
+            jv = js.get(k)
+            if isinstance(jv, (int, float)) and 1.0 <= float(jv) <= 5.0:
+                per_criterion[k][0].append(hv)
+                per_criterion[k][1].append(float(jv))
+            avg += hs[k]
+        judge_avg = js.get("average_score")
+        if isinstance(judge_avg, (int, float)):
+            judge_avgs.append(float(judge_avg))
+
+    print("\n Per-criterion human-vs-judge Pearson r (higher = better calibrated):")
+    for k, (h, j) in per_criterion.items():
+        r = _pearson(h, j)
+        r_txt = f"{r:+.3f}" if r is not None else "n/a (too few points / no variance)"
+        print(f"   {k:<26} r={r_txt}  (n={len(h)})")
+
+    if judge_avgs:
+        hist = {}
+        for s in judge_avgs:
+            bucket = f"{int(s)}-{int(s) + 1}" if s != int(s) else str(int(s))
+            hist[bucket] = hist.get(bucket, 0) + 1
+        spread = max(judge_avgs) - min(judge_avgs)
+        print(f"\n Judge functional average-score distribution (n={len(judge_avgs)}):")
+        for bucket in sorted(hist):
+            print(f"   {bucket:>7}: {'#' * hist[bucket]} {hist[bucket]}")
+        print(f"   Spread: {spread:.2f} points", end="")
+        if spread < 1.0:
+            print("  ⚠️ compressed distribution — rubric may be under-differentiating (calibration bias)")
+        else:
+            print("  OK")
+    print()
 
 
 def compute_agreement(sample_path: Path) -> None:
@@ -136,6 +208,7 @@ def compute_agreement(sample_path: Path) -> None:
     print(" Diễn giải Kappa (Landis & Koch): <0.20 poor | 0.21-0.40 fair |")
     print(" 0.41-0.60 moderate | 0.61-0.80 substantial | 0.81-1.00 almost perfect")
     print("=" * 70)
+    _print_calibration_diagnostics(sample)
 
 
 if __name__ == "__main__":
