@@ -36,12 +36,15 @@ MANUAL_REVIEW_NOTE = (
     "Mô hình chưa đủ chắc chắn để kết luận về hồ sơ này. "
     "Hệ thống không gọi LLM và không tạo lời khuyên can thiệp tự động. "
     "Cố vấn cần đối chiếu dữ liệu học tập, xác minh thông tin với sinh viên "
-    "và bổ sung dữ liệu trước khi đánh giá lại."
+    "và bổ sung dữ liệu trước khi đánh giá lại; "
+    "quyết định và đánh giá rủi ro cuối cùng thuộc về Cố vấn học tập."
 )
 INSUFFICIENT_DATA_NOTE = (
     "Không gọi mô hình AI: dự đoán ở trạng thái insufficient_data (thiếu dữ "
     "liệu học tập/hành vi đầu vào) nên mọi phân tích tự động sẽ không có cơ sở. "
-    "Cố vấn cần kiểm tra dữ liệu học vụ hoặc liên hệ trực tiếp sinh viên."
+    "Cố vấn cần kiểm tra dữ liệu học vụ hoặc liên hệ trực tiếp sinh viên. "
+    "Điểm rủi ro (nếu được hiển thị) chỉ là giá trị ngoại suy kỹ thuật trên "
+    "dữ liệu điền khuyết, KHÔNG dùng để kết luận rủi ro."
 )
 
 BRIEF_SYSTEM_PROMPT = (
